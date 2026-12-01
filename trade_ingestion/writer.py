@@ -167,6 +167,9 @@ def write_trades_detailed(
         updated_rows = 0
         skipped_duplicates = 0
         for trade in trades:
+            if trade.open_date is None and _is_existing_close(table, headers, trade):
+                skipped_duplicates += 1
+                continue
             match = _find_existing_row_to_update(table, headers, trade)
             if match is not None:
                 row_index, row = match
@@ -502,6 +505,38 @@ def _make_close_composite_dedup_key(trade: CanonicalTrade) -> str:
     close_date = trade.close_date.isoformat() if trade.close_date else ""
     exit_price = f"{trade.exit_price:g}" if trade.exit_price is not None else ""
     return f"{base}|{close_date}|{exit_price}"
+
+
+def _is_existing_close(table: Any, headers: list[str], trade: CanonicalTrade) -> bool:
+    if trade.close_date is None or trade.exit_price is None:
+        return False
+    if "Close Date" not in headers or "Exit Price" not in headers:
+        return False
+    data_range = getattr(table, "DataBodyRange", None)
+    if data_range is None:
+        return False
+    rows = _normalize_table_rows(data_range.Value, len(headers))
+    col_indices = {name: headers.index(name) if name in headers else None for name in DEDUP_COLUMNS}
+    symbol_index = headers.index(STOCK_SYMBOL_COLUMN) if STOCK_SYMBOL_COLUMN in headers else None
+    account_index = headers.index("Account") if "Account" in headers else None
+    close_index = headers.index("Close Date")
+    exit_index = headers.index("Exit Price")
+    candidates: list[tuple[int, list[Any]]] = []
+    for index, row in enumerate(rows):
+        if close_index >= len(row) or exit_index >= len(row):
+            continue
+        if _row_date_isoformat(row[close_index]) != trade.close_date.isoformat():
+            continue
+        try:
+            if abs(float(row[exit_index]) - trade.exit_price) > MATCH_EPSILON:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if not _is_exact_quantity_match(row, headers, trade.quantity):
+            continue
+        if _row_matches_trade(row, headers, trade, col_indices, symbol_index, account_index):
+            candidates.append((index, row))
+    return bool(_filter_candidates_by_option_fields(candidates, headers, trade))
 
 
 def _find_existing_row_to_update(

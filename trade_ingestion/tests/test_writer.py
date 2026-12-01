@@ -1491,6 +1491,34 @@ Nov-25-2026,YOU SOLD CLOSING TRANSACTION,PEP270115C145,-1,4.9,489.32,0.65,0.03
         assert len(older_rows) == 1
         assert closed[10] == pytest.approx(trades[0].fees + 1.3)
 
+    # Excel returns each inserted row as a sequence, rather than the fake's cell dictionary.
+    table.DataBodyRange.Value = [
+        [row.get(index + 1) for index in range(len(headers))] if isinstance(row, dict) else row
+        for row in table.DataBodyRange.Value
+    ]
+    repeated = writer.write_trades_detailed(workbook_path, TABLE_NAME, trades)
+    assert repeated.rows_written == 0
+    assert repeated.skipped_duplicates == 1
+    assert newer.values[9] == 2.0
+    assert newer.values[13] == "Open"
+
+
+@pytest.mark.parametrize("account, expiry, call_put", [
+    ("Other", date(2024, 1, 19), "Call"),
+    ("Fidelity", date(2024, 2, 16), "Call"),
+    ("Fidelity", date(2024, 1, 19), "Put"),
+])
+def test_existing_close_dedup_respects_account_and_option_contract(
+    account: str, expiry: date, call_put: str
+) -> None:
+    headers = ["Stock", "Stock Symbol", "Open Date", "Exp Date", "Call or Put", "B/S",
+               "Strike Price", "C", "Exit Price", "Close Date", "Account"]
+    table = FakeTable(headers, [
+        ["SPY", "SPY", date(2024, 1, 2), expiry, call_put, "B", 450.0, 1.0,
+         3.0, date(2024, 1, 5), account],
+    ])
+    assert not writer._is_existing_close(table, headers, _trade(open_date=None))
+
 
 def test_write_trades_skips_none_values(monkeypatch: Any, tmp_path: Path) -> None:
     workbook_path = tmp_path / "ledger.xlsx"
