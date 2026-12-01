@@ -545,16 +545,18 @@ def _find_existing_row_to_update(
     # option contracts (e.g. different expiries, or a put vs. a call) can both
     # reach this point sharing the same underlying/side/strike/quantity
     # profile. Narrow to rows whose option identifiers agree with the incoming
-    # trade *before* considering exact-quantity/uniqueness, so a same-quantity
-    # row for the wrong contract is never preferred over the correct contract
-    # (which may hold a different, larger quantity).
+    # trade before selecting a row.
     option_candidates = _filter_candidates_by_option_fields(candidates, headers, trade)
+    if not option_candidates:
+        return None
 
-    # An exact-quantity match is unambiguous even when a larger, partially-open
-    # row also satisfies the relaxed `row_quantity >= close_quantity` comparison
-    # in `_row_matches_trade` (e.g. rows open for 50 and 100 shares both "match"
-    # a 50-share close). Prefer the exact match so it closes outright instead of
-    # being folded into a partial-close split.
+    if trade.open_date is None:
+        # TODO: Without a broker open-lot reference, reconcile close-only trades
+        # FIFO; ties are resolved by table order.
+        return _fifo_earliest_candidate(option_candidates, headers)
+
+    # A trade with an open date identifies its lot more precisely; retain the
+    # exact-quantity preference for matches to that specific open.
     exact_candidates = [
         (idx, row) for idx, row in option_candidates if _is_exact_quantity_match(row, headers, trade.quantity)
     ]
