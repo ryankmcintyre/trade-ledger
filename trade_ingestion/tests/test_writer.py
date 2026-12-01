@@ -1520,6 +1520,92 @@ def test_existing_close_dedup_respects_account_and_option_contract(
     assert not writer._is_existing_close(table, headers, _trade(open_date=None))
 
 
+@pytest.mark.parametrize("with_lot_id", [False, True])
+@pytest.mark.parametrize("quantity", [3.0, 4.0, 6.0])
+def test_close_across_existing_lots_fifo_and_reimport(
+    monkeypatch: Any, tmp_path: Path, with_lot_id: bool, quantity: float
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = ["Stock", "Stock Symbol", "Open Date", "Exp Date", "Call or Put", "B/S",
+               "Strike Price", "Premium", "C", "Fees", "Exit Price", "Close Date", "Status", "Account"]
+    rows = [
+        ["SPY", "SPY", date(2024, 1, 3), date(2024, 1, 19), "Call", "B",
+         450.0, 3.0, 3.0, 3.0, None, None, "Open", "Fidelity"],
+        ["SPY", "SPY", date(2024, 1, 2), date(2024, 1, 19), "Call", "B",
+         450.0, 2.0, 1.0, 1.0, None, None, "Open", "Fidelity"],
+        ["SPY", "SPY", date(2024, 1, 1), date(2024, 2, 16), "Call", "B",
+         450.0, 1.0, 5.0, 5.0, None, None, "Open", "Fidelity"],
+    ]
+    if with_lot_id:
+        headers.append("Lot ID")
+        for row, lot_id in zip(rows, ["new", "old", "other"]):
+            row.append(lot_id)
+    table = FakeTable(headers, rows)
+    app = FakeApp([])
+    app.books.append(FakeBook(str(workbook_path.resolve()), table, app))
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+
+    close = _trade(open_date=None, quantity=quantity, lot_id="aggregated-close")
+    close.premium = None
+    close.stock_price_open = None
+    close.fees = quantity * 0.5
+    close.status = "Closed"
+    result = writer.write_trades_detailed(workbook_path, TABLE_NAME, [close])
+
+    closed = [row.values for row in table.rows_by_number.values() if row.values.get(13) == "Closed"]
+    assert result.rows_written == (3 if quantity == 6 else 2)
+    assert sum(row[9] for row in closed) == quantity
+    assert sum(row[10] for row in closed) == pytest.approx(min(quantity, 4.0) + quantity * 0.5)
+    old = next(row for row in closed if row.get(3) == date(2024, 1, 2))
+    assert old[9] == 1.0
+    assert old[10] == pytest.approx(1.5)
+    assert old[8] == 2.0
+    other = next(row.values for row in table.rows_by_number.values() if row.values.get(4) == date(2024, 2, 16))
+    assert other[9] == 5.0 and other[13] == "Open"
+    if quantity == 3:
+        remaining = next(row.values for row in table.rows_by_number.values()
+                         if row.values.get(3) == date(2024, 1, 3) and row.values.get(13) == "Open")
+        assert remaining[9] == 1.0
+        assert remaining[10] == pytest.approx(1.0)
+    if quantity == 6:
+        orphan = next(row for row in closed if row.get(3) is None)
+        assert orphan[9] == 2.0
+        assert orphan[10] == pytest.approx(1.0)
+
+    table.DataBodyRange.Value = [
+        [_row_value(row, index) for index in range(1, len(headers) + 1)]
+        for row in table.DataBodyRange.Value
+    ]
+    repeated = writer.write_trades_detailed(workbook_path, TABLE_NAME, [close])
+    assert repeated.rows_written == 0
+    assert repeated.skipped_duplicates == 1
+
+
+def test_short_stock_cover_spans_oldest_lots(monkeypatch: Any, tmp_path: Path) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = ["Stock", "Stock Symbol", "Open Date", "B/S", "Premium", "C",
+               "Fees", "Exit Price", "Close Date", "Status", "Account"]
+    table = FakeTable(headers, [
+        ["AMZN", "AMZN", date(2026, 10, 28), "C", 231.3, -0.02, 0.2, None, None, "Open", "Fidelity"],
+        ["AMZN", "AMZN", date(2026, 10, 27), "C", 232.0, -0.01, 0.1, None, None, "Open", "Fidelity"],
+        ["AMZN", "AMZN", date(2026, 10, 26), "C", 230.0, 0.5, 0.0, None, None, "Open", "Fidelity"],
+    ])
+    app = FakeApp([])
+    app.books.append(FakeBook(str(workbook_path.resolve()), table, app))
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    csv = """Date,Activity Description,Symbol,Quantity,Price,Commission
+Oct-29-2026,YOU BOUGHT SHORT COVER,AMZN,2,229.08,0.2
+"""
+    close = match_trades(parse_fidelity_csv_detailed(csv).events)
+    assert writer.write_trades(workbook_path, TABLE_NAME, close) == 2
+    closed = [row.values for row in table.rows_by_number.values() if row.values.get(10) == "Closed"]
+    assert sum(row[6] for row in closed) == pytest.approx(-0.02)
+    assert sum(row[7] for row in closed) == pytest.approx(0.4)
+    assert table.DataBodyRange.Value[2][5] == 0.5
+
+
 def test_write_trades_skips_none_values(monkeypatch: Any, tmp_path: Path) -> None:
     workbook_path = tmp_path / "ledger.xlsx"
     workbook_path.write_text("placeholder", encoding="utf-8")
