@@ -1603,7 +1603,57 @@ Oct-29-2026,YOU BOUGHT SHORT COVER,AMZN,2,229.08,0.2
     closed = [row.values for row in table.rows_by_number.values() if row.values.get(10) == "Closed"]
     assert sum(row[6] for row in closed) == pytest.approx(-0.02)
     assert sum(row[7] for row in closed) == pytest.approx(0.4)
-    assert table.DataBodyRange.Value[2][5] == 0.5
+    long_row = next(row.values for row in table.rows_by_number.values() if row.values.get(3) == date(2026, 10, 26))
+    assert long_row[6] == 0.5
+
+
+@pytest.mark.parametrize("price_only", [False, True])
+def test_close_across_three_lots_ignores_future_lots_and_reimports(
+    monkeypatch: Any, tmp_path: Path, price_only: bool
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = ["Stock", "Stock Symbol", "Open Date", "B/S", "C", "Exit Price", "Close Date", "Status", "Account"]
+    table = FakeTable(headers, [
+        ["SPY", "SPY", date(2024, 1, 2), "B", 1.0, None, None, "Open", "Fidelity"],
+        ["SPY", "SPY", date(2024, 1, 3), "B", 1.0, None, None, "Open", "Fidelity"],
+        ["SPY", "SPY", date(2024, 1, 4), "B", 1.0, None, None, "Open", "Fidelity"],
+        ["SPY", "SPY", date(2024, 1, 6), "B", 2.0, None, None, "Open", "Fidelity"],
+    ])
+    app = FakeApp([])
+    app.books.append(FakeBook(str(workbook_path.resolve()), table, app))
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(open_date=None, quantity=3.0)
+    close.status = "Closed"
+    if price_only:
+        close.close_date = None
+
+    assert writer.write_trades(workbook_path, TABLE_NAME, [close]) == 3
+    assert [row[7] for row in table.DataBodyRange.Value] == ["Closed", "Closed", "Closed", "Open"]
+    assert writer.write_trades_detailed(workbook_path, TABLE_NAME, [close]).rows_written == 0
+
+
+def test_distinct_multi_lot_closes_in_same_import_are_not_deduplicated(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = ["Stock", "Stock Symbol", "Open Date", "B/S", "C", "Exit Price", "Close Date", "Status", "Account"]
+    table = FakeTable(headers, [
+        ["SPY", "SPY", date(2024, 1, day), "B", 1.0, None, None, "Open", "Fidelity"]
+        for day in (1, 2, 3, 4)
+    ])
+    app = FakeApp([])
+    app.books.append(FakeBook(str(workbook_path.resolve()), table, app))
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    first = _trade(open_date=None, quantity=2.0, lot_id="first")
+    second = _trade(open_date=None, quantity=2.0, lot_id="second")
+    first.status = second.status = "Closed"
+
+    result = writer.write_trades_detailed(workbook_path, TABLE_NAME, [first, second])
+    assert result.rows_written == 4
+    assert result.skipped_duplicates == 0
+    assert all(row[7] == "Closed" for row in table.DataBodyRange.Value)
 
 
 def test_write_trades_skips_none_values(monkeypatch: Any, tmp_path: Path) -> None:
