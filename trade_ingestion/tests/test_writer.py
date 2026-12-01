@@ -1418,14 +1418,14 @@ def test_write_trades_fifo_fallback_uses_real_date_objects(
     assert split_row[3] == date(2024, 1, 1)  # Open Date carried from the earliest row
 
 
-def test_write_trades_rejects_ambiguous_close_match(monkeypatch: Any, tmp_path: Path) -> None:
+def test_write_trades_uses_fifo_for_equal_quantity_close_matches(monkeypatch: Any, tmp_path: Path) -> None:
     workbook_path = tmp_path / "ledger.xlsx"
     workbook_path.write_text("placeholder", encoding="utf-8")
 
-    headers = ["Stock", "Stock Symbol", "Open Date", "B/S", "C", "Account"]
+    headers = ["Stock", "Stock Symbol", "Open Date", "B/S", "C", "Account", "Exit Price", "Close Date"]
     existing_rows = [
-        ["SPY", "SPY", date(2024, 1, 2), "B", 1.0, "Fidelity"],
-        ["SPY", "SPY", date(2024, 1, 3), "B", 1.0, "Fidelity"],
+        ["SPY", "SPY", date(2024, 1, 3), "B", 1.0, "Fidelity", None, None],
+        ["SPY", "SPY", date(2024, 1, 2), "B", 1.0, "Fidelity", None, None],
     ]
     table = FakeTable(headers, existing_rows)
     app = FakeApp([])
@@ -1438,8 +1438,58 @@ def test_write_trades_rejects_ambiguous_close_match(monkeypatch: Any, tmp_path: 
     trade.exit_price = 3.0
     trade.close_date = date(2024, 1, 5)
 
-    with pytest.raises(ValueError, match="Multiple existing rows matched close trade"):
-        writer.write_trades(workbook_path, TABLE_NAME, [trade])
+    assert writer.write_trades(workbook_path, TABLE_NAME, [trade]) == 1
+    assert table.rows_by_number[2].values[7] is None
+    assert table.rows_by_number[3].values[7] == 3.0
+    assert table.added_rows == []
+
+
+@pytest.mark.parametrize("old_quantity", [2.0, 3.0])
+def test_fidelity_close_uses_oldest_matching_option_row(
+    monkeypatch: Any, tmp_path: Path, old_quantity: float
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = ["Stock", "Stock Symbol", "Open Date", "Exp Date", "Call or Put", "B/S",
+               "Strike Price", "Premium", "C", "Fees", "Exit Price", "Close Date", "Status", "Account"]
+    table = FakeTable(headers, [
+        ["PEP", "PEP", date(2026, 11, 19), date(2027, 1, 15), "Call", "B",
+         145.0, 2.43, 2.0, 1.3, None, None, "Open", "Fidelity"],
+        ["PEP", "PEP", date(2026, 11, 17), date(2027, 1, 15), "Call", "B",
+         145.0, 4.3, old_quantity, 1.3, None, None, "Open", "Fidelity"],
+    ])
+    app = FakeApp([])
+    app.books.append(FakeBook(str(workbook_path.resolve()), table, app))
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+
+    csv = """Date,Activity Description,Symbol,Quantity,Price,Amount,Commission,Fees
+Nov-25-2026,YOU SOLD CLOSING TRANSACTION,PEP270115C145,-1,4.5,449.34,0.65,0.01
+Nov-25-2026,YOU SOLD CLOSING TRANSACTION,PEP270115C145,-1,4.9,489.32,0.65,0.03
+"""
+    trades = match_trades(parse_fidelity_csv_detailed(csv).events)
+    assert len(trades) == 1
+    assert trades[0].quantity == 2.0
+    assert trades[0].exit_price == pytest.approx(4.7)
+
+    assert writer.write_trades(workbook_path, TABLE_NAME, trades) == 1
+    newer = next(row for row in table.rows_by_number.values() if row.values.get(3) == date(2026, 11, 19))
+    assert newer.values[9] == 2.0
+    assert newer.values[13] == "Open"
+    older_rows = [row.values for row in table.rows_by_number.values()
+                  if row.values.get(3) == date(2026, 11, 17)]
+    closed = next(row for row in older_rows if row.get(13) == "Closed")
+    assert closed[9] == 2.0
+    assert closed[11] == pytest.approx(4.7)
+    assert closed[12] == date(2026, 11, 25)
+    assert closed[8] == 4.3
+    if old_quantity > 2:
+        remaining = next(row for row in older_rows if row.get(13) == "Open")
+        assert remaining[9] == 1.0
+        assert remaining[10] == pytest.approx(1.3 / 3)
+        assert closed[10] == pytest.approx(trades[0].fees + 1.3 * 2 / 3)
+    else:
+        assert len(older_rows) == 1
+        assert closed[10] == pytest.approx(trades[0].fees + 1.3)
 
 
 def test_write_trades_skips_none_values(monkeypatch: Any, tmp_path: Path) -> None:
