@@ -1633,16 +1633,27 @@ def test_close_across_three_lots_ignores_future_lots_and_reimports(
     assert writer.write_trades_detailed(workbook_path, TABLE_NAME, [close]).rows_written == 0
 
 
+@pytest.mark.parametrize("with_lot_id", [False, True])
 def test_distinct_multi_lot_closes_in_same_import_are_not_deduplicated(
-    monkeypatch: Any, tmp_path: Path
+    monkeypatch: Any, tmp_path: Path, with_lot_id: bool
 ) -> None:
     workbook_path = tmp_path / "ledger.xlsx"
     workbook_path.write_text("placeholder", encoding="utf-8")
-    headers = ["Stock", "Stock Symbol", "Open Date", "B/S", "C", "Exit Price", "Close Date", "Status", "Account"]
-    table = FakeTable(headers, [
+    headers = [
+        "Stock", "Stock Symbol", "Open Date", "B/S", "C", "Exit Price",
+        "Close Date", "Status", "Account", "Close Event ID",
+    ]
+    rows = [
         ["SPY", "SPY", date(2024, 1, day), "B", 1.0, None, None, "Open", "Fidelity"]
         for day in (1, 2, 3, 4)
-    ])
+    ]
+    for row in rows:
+        row.append(None)
+    if with_lot_id:
+        headers.append("Lot ID")
+        for row, lot_id in zip(rows, ["open-1", "open-2", "open-3", "open-4"]):
+            row.append(lot_id)
+    table = FakeTable(headers, rows)
     app = FakeApp([])
     app.books.append(FakeBook(str(workbook_path.resolve()), table, app))
     monkeypatch.setattr(writer, "xw", FakeXw(app))
@@ -1654,6 +1665,20 @@ def test_distinct_multi_lot_closes_in_same_import_are_not_deduplicated(
     assert result.rows_written == 4
     assert result.skipped_duplicates == 0
     assert all(row[7] == "Closed" for row in table.DataBodyRange.Value)
+    close_event_index = headers.index("Close Event ID")
+    assert sorted(row[close_event_index] for row in table.DataBodyRange.Value) == [
+        "first", "first", "second", "second",
+    ]
+    if with_lot_id:
+        lot_id_index = headers.index("Lot ID")
+        assert [row[lot_id_index] for row in table.DataBodyRange.Value] == [
+            "open-1", "open-2", "open-3", "open-4",
+        ]
+
+    repeated = writer.write_trades_detailed(workbook_path, TABLE_NAME, [first, second])
+    assert repeated.rows_written == 0
+    assert repeated.skipped_duplicates == 2
+    assert len(table.DataBodyRange.Value) == 4
 
 
 def test_write_trades_skips_none_values(monkeypatch: Any, tmp_path: Path) -> None:

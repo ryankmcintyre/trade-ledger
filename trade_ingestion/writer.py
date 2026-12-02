@@ -9,6 +9,7 @@ from typing import Any, Callable, TypeVar
 import xlwings as xw
 
 from constants import (
+    CLOSE_EVENT_ID_COLUMN,
     DEDUP_COLUMNS,
     FIELD_TO_COLUMN,
     LINKED_DATA_TYPE_CULTURE,
@@ -170,6 +171,12 @@ def write_trades_detailed(
         skipped_duplicates = 0
         processed_closes: set[tuple[Any, ...]] = set()
         for trade in trades:
+            if (
+                trade.open_date is None
+                and (trade.close_date is not None or trade.exit_price is not None)
+                and not trade.close_event_id
+            ):
+                trade = replace(trade, close_event_id=trade.lot_id or None)
             if trade.open_date is None and (trade.close_date is not None or trade.exit_price is not None):
                 identity = (trade.lot_id, trade.account, trade.symbol, trade.side,
                             trade.quantity, trade.close_date, trade.exit_price)
@@ -560,10 +567,27 @@ def _is_existing_close(
         if _row_matches_trade(row, headers, trade, col_indices, symbol_index, account_index, require_capacity=False):
             candidates.append((index, row))
     candidates = _filter_candidates_by_option_fields(candidates, headers, trade)
+    if trade.close_event_id and CLOSE_EVENT_ID_COLUMN in headers:
+        close_event_index = headers.index(CLOSE_EVENT_ID_COLUMN)
+        event_candidates = [
+            row for _, row in candidates
+            if close_event_index < len(row)
+            and str(row[close_event_index] or "").strip() == trade.close_event_id
+        ]
+        if event_candidates:
+            quantities = [_row_quantity(row, headers) for row in event_candidates]
+            return bool(quantities) and all(quantity is not None for quantity in quantities) and abs(
+                sum(quantity for quantity in quantities if quantity is not None) - trade.quantity
+            ) <= MATCH_EPSILON
+        if any(
+            close_event_index < len(row) and row[close_event_index] not in (None, "")
+            for _, row in candidates
+        ):
+            return False
     if any(_is_exact_quantity_match(row, headers, trade.quantity) for _, row in candidates):
         return True
-    # TODO: Workbooks do not record a close-event ID on in-place updates. Group
-    # matching closed rows by their available close fields to recognize reimports.
+    # TODO: Legacy workbooks may not have a Close Event ID column. Group matching
+    # closed rows by their available close fields to recognize reimports.
     quantities = [_row_quantity(row, headers) for _, row in candidates]
     return bool(quantities) and all(quantity is not None for quantity in quantities) and abs(
         sum(quantity for quantity in quantities if quantity is not None) - trade.quantity

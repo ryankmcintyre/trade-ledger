@@ -68,6 +68,7 @@ def match_trades_with_summary(events: list[RawEvent]) -> MatchResult:
                 close_date=_resolve_close_date(event),
                 split_suffix=None,
                 status=_resolve_trade_status(event.effect, is_open=False),
+                close_event_id=event.lot_id,
             )
             results.append(trade)
 
@@ -244,6 +245,7 @@ def _make_trade(
     close_date: date | None,
     split_suffix: str | None,
     status: str | None,
+    close_event_id: str | None = None,
 ) -> CanonicalTrade:
     lot_id = lot.event.lot_id if split_suffix is None else f"{lot.event.lot_id}:{split_suffix}"
     side, quantity = _canonical_position(lot.event, quantity)
@@ -266,6 +268,7 @@ def _make_trade(
         account=lot.event.account,
         stock=_resolve_stock(lot.event.underlying),
         status=status,
+        close_event_id=close_event_id,
     )
 
 
@@ -291,4 +294,5 @@ def _make_orphan_close(event: RawEvent, quantity: float, fees: float | None, *, 
         account=event.account,
         stock=_resolve_stock(event.underlying),
         status=status,
+        close_event_id=event.lot_id,
     )

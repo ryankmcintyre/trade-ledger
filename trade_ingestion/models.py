@@ -44,6 +44,7 @@ class CanonicalTrade:
     account: str
     stock: str  # Display value for Column A (ticker or display name from UNDERLYING_DISPLAY_MAP)
     status: str | None = None
+    close_event_id: str | None = None
 
     def __post_init__(self) -> None:
         self.call_or_put = normalize_option_type(self.call_or_put)

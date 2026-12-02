@@ -88,6 +88,8 @@ Ingested 12 trade rows to /Users/ryan/trades/ledger.xlsx [tbl_trades]; skipped 3
 - **Skipped** — rows already present in the workbook (deduplicated by Lot ID when the workbook has that column, else a composite key: Stock + Open Date + B/S + Quantity + Strike Price)
 - **Open positions** — trades with no matching close event in the imported file (written as open rows with blank `exit_price` and `close_date`)
 
+For reliable reimport deduplication of distinct closes allocated across multiple lots, add an optional `Close Event ID` column to `tbl_trades`. The writer stores close-event identities there independently of the opening `Lot ID`; existing workbooks without this column retain legacy close deduplication.
+
 ---
 
 ## Supported brokers
