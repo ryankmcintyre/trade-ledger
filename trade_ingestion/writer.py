@@ -170,6 +170,15 @@ def write_trades_detailed(
         updated_rows = 0
         skipped_duplicates = 0
         processed_closes: set[tuple[Any, ...]] = set()
+        close_event_quantities: dict[str, float] = {}
+        for close_trade in trades:
+            if close_trade.close_event_id and (
+                close_trade.close_date is not None or close_trade.exit_price is not None
+            ):
+                close_event_quantities[close_trade.close_event_id] = (
+                    close_event_quantities.get(close_trade.close_event_id, 0.0)
+                    + close_trade.quantity
+                )
         for trade in trades:
             if (
                 trade.open_date is None
@@ -180,7 +189,13 @@ def write_trades_detailed(
             if trade.open_date is None and (trade.close_date is not None or trade.exit_price is not None):
                 identity = (trade.lot_id, trade.account, trade.symbol, trade.side,
                             trade.quantity, trade.close_date, trade.exit_price)
-                if identity in processed_closes or _is_existing_close(table, headers, trade, initial_rows):
+                if identity in processed_closes or _is_existing_close(
+                    table,
+                    headers,
+                    trade,
+                    initial_rows,
+                    expected_quantity=close_event_quantities.get(trade.close_event_id or ""),
+                ):
                     skipped_duplicates += 1
                     continue
                 processed_closes.add(identity)
@@ -532,7 +547,12 @@ def _make_close_composite_dedup_key(trade: CanonicalTrade) -> str:
 
 
 def _is_existing_close(
-    table: Any, headers: list[str], trade: CanonicalTrade, rows: list[list[Any]] | None = None
+    table: Any,
+    headers: list[str],
+    trade: CanonicalTrade,
+    rows: list[list[Any]] | None = None,
+    *,
+    expected_quantity: float | None = None,
 ) -> bool:
     if trade.close_date is None and trade.exit_price is None:
         return False
@@ -576,8 +596,9 @@ def _is_existing_close(
         ]
         if event_candidates:
             quantities = [_row_quantity(row, headers) for row in event_candidates]
+            close_quantity = expected_quantity if expected_quantity is not None else trade.quantity
             return bool(quantities) and all(quantity is not None for quantity in quantities) and abs(
-                sum(quantity for quantity in quantities if quantity is not None) - trade.quantity
+                sum(quantity for quantity in quantities if quantity is not None) - close_quantity
             ) <= MATCH_EPSILON
         if any(
             close_event_index < len(row) and row[close_event_index] not in (None, "")

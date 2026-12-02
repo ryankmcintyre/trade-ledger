@@ -1520,6 +1520,41 @@ def test_existing_close_dedup_respects_account_and_option_contract(
     assert not writer._is_existing_close(table, headers, _trade(open_date=None))
 
 
+def test_mixed_matched_and_orphan_close_reimport_uses_full_event_quantity(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock", "Stock Symbol", "Open Date", "Exp Date", "Call or Put", "B/S",
+        "Strike Price", "Premium", "C", "Exit Price", "Close Date", "Status",
+        "Account", "Close Event ID", "Lot ID",
+    ]
+    close_event_id = "close-event-1"
+    table = FakeTable(headers, [
+        ["SPY", "SPY", date(2024, 1, 2), date(2024, 1, 19), "Call", "B",
+         450.0, 2.0, 1.0, 3.0, date(2024, 1, 5), "Closed", "Fidelity",
+         close_event_id, "open-lot-1"],
+        ["SPY", "SPY", None, date(2024, 1, 19), "Call", "B",
+         450.0, None, 2.0, 3.0, date(2024, 1, 5), "Closed", "Fidelity",
+         close_event_id, f"{close_event_id}:close-remainder"],
+    ])
+    app = FakeApp([])
+    app.books.append(FakeBook(str(workbook_path.resolve()), table, app))
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+
+    matched = _trade(open_date=date(2024, 1, 2), quantity=1.0, lot_id="open-lot-1")
+    orphan = _trade(open_date=None, quantity=2.0, lot_id=close_event_id)
+    matched.close_event_id = orphan.close_event_id = close_event_id
+    matched.status = orphan.status = "Closed"
+
+    result = writer.write_trades_detailed(workbook_path, TABLE_NAME, [matched, orphan])
+
+    assert result.rows_written == 0
+    assert result.skipped_duplicates == 2
+    assert len(table.DataBodyRange.Value) == 2
+
+
 @pytest.mark.parametrize("with_lot_id", [False, True])
 @pytest.mark.parametrize("quantity", [3.0, 4.0, 6.0])
 def test_close_across_existing_lots_fifo_and_reimport(
