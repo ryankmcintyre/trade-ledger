@@ -170,13 +170,19 @@ def write_trades_detailed(
         updated_rows = 0
         skipped_duplicates = 0
         processed_closes: set[tuple[Any, ...]] = set()
-        close_event_quantities: dict[str, float] = {}
+        close_event_quantities: dict[tuple[str, str, str, str], float] = {}
         for close_trade in trades:
             if close_trade.close_event_id and (
                 close_trade.close_date is not None or close_trade.exit_price is not None
             ):
-                close_event_quantities[close_trade.close_event_id] = (
-                    close_event_quantities.get(close_trade.close_event_id, 0.0)
+                close_event_key = (
+                    close_trade.close_event_id,
+                    close_trade.account,
+                    close_trade.symbol,
+                    close_trade.side,
+                )
+                close_event_quantities[close_event_key] = (
+                    close_event_quantities.get(close_event_key, 0.0)
                     + close_trade.quantity
                 )
         for trade in trades:
@@ -194,7 +200,9 @@ def write_trades_detailed(
                     headers,
                     trade,
                     initial_rows,
-                    expected_quantity=close_event_quantities.get(trade.close_event_id or ""),
+                    expected_quantity=close_event_quantities.get(
+                        (trade.close_event_id or "", trade.account, trade.symbol, trade.side)
+                    ),
                 ):
                     skipped_duplicates += 1
                     continue
