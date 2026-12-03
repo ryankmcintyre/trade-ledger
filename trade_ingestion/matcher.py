@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time
 from typing import Deque
 
 from constants import COMMON_STOCK_SIDE, SHORT_SIDE, UNDERLYING_DISPLAY_MAP
@@ -116,8 +116,10 @@ def match_trades_with_summary(events: list[RawEvent]) -> MatchResult:
 
 def _pre_aggregate(events: list[RawEvent]) -> list[RawEvent]:
     """Merge same-day, same-symbol, same-side, same-effect events with weighted-average pricing."""
+    ordered_events = [event for event in events if event.execution_order is not None]
+    aggregateable_events = [event for event in events if event.execution_order is None]
     groups: dict[tuple[str, str, str, str, date], list[RawEvent]] = defaultdict(list)
-    for event in events:
+    for event in aggregateable_events:
         key = (event.account, event.symbol, event.side, event.effect, event.trade_date)
         groups[key].append(event)
 
@@ -159,11 +161,19 @@ def _pre_aggregate(events: list[RawEvent]) -> list[RawEvent]:
             fees=total_fees,
             effect=base.effect,
         ))
-    return aggregated
+    return aggregated + ordered_events
 
 
-def _event_sort_key(event: RawEvent) -> tuple[object, int, str]:
-    return (event.trade_date, 0 if event.effect == "OPEN" else 1, event.lot_id)
+def _event_sort_key(event: RawEvent) -> tuple[datetime, int, int, str]:
+    if event.execution_order is not None:
+        execution_time = event.execution_time or datetime.combine(event.trade_date, time.min)
+        return execution_time, 0, event.execution_order, event.lot_id
+    return (
+        datetime.combine(event.trade_date, time.min),
+        0 if event.effect == "OPEN" else 1,
+        0,
+        event.lot_id,
+    )
 
 
 def _matching_open_lot_keys(event: RawEvent) -> tuple[tuple[str, str, str], ...]:

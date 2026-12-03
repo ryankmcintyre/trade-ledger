@@ -7,14 +7,15 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from constants import IGNORED_TICKERS
-from trade_ingestion.adapters import parse_fidelity_csv_detailed
+from trade_ingestion.adapters import parse_fidelity_csv_detailed, parse_schwab_csv_detailed
 from trade_ingestion.matcher import match_trades_with_summary
-from trade_ingestion.models import CanonicalTrade, FidelityParseResult, RawEvent, ResolutionFailure
+from trade_ingestion.models import CanonicalTrade, ParseResult, RawEvent, ResolutionFailure
 from trade_ingestion.writer import ConversionFailure, write_trades_detailed
 
-Adapter = Callable[[str, "Callable[[str, str], str | None] | None", "str | None"], FidelityParseResult]
+Adapter = Callable[[str, "Callable[[str, str], str | None] | None", "str | None"], ParseResult]
 ADAPTERS: dict[str, Adapter] = {
     "fidelity": parse_fidelity_csv_detailed,
+    "schwab": parse_schwab_csv_detailed,
 }
 
 
@@ -26,6 +27,7 @@ class PipelineResult:
     failed_conversions: list[str] = field(default_factory=list)
     conversion_failures: list[ConversionFailure] = field(default_factory=list)
     symbol_failures: list[ResolutionFailure] = field(default_factory=list)
+    parse_warnings: list[str] = field(default_factory=list)
     unreconciled_closes: list[tuple[CanonicalTrade, str]] = field(default_factory=list)
 
 
@@ -66,6 +68,7 @@ def run_pipeline(
         failed_conversions=write_result.failed_conversions,
         conversion_failures=write_result.conversion_failures,
         symbol_failures=parse_result.symbol_failures,
+        parse_warnings=parse_result.warnings,
         unreconciled_closes=write_result.unreconciled_closes,
     )
 
@@ -88,7 +91,7 @@ def _is_ignored_ticker(ticker: str | None) -> bool:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Ingest broker trade CSVs into the trade ledger workbook.")
-    parser.add_argument("broker", help="Broker adapter name, for example: fidelity")
+    parser.add_argument("broker", help="Broker adapter name, for example: fidelity or schwab")
     parser.add_argument("csv_path", type=Path, help="Path to the broker export CSV file")
     parser.add_argument(
         "--workbook",
@@ -188,6 +191,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"(input symbol {symbol_failure.input_value!r}; attempted symbol {attempted_symbol!r}): "
             f"{symbol_failure.error}"
         )
+    for warning in result.parse_warnings:
+        print(f"Warning: {warning} Review manually.")
     if result.failed_conversions:
         tickers = ", ".join(sorted(set(result.failed_conversions)))
         row_label = "row" if len(result.failed_conversions) == 1 else "rows"

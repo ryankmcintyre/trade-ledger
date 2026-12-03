@@ -10,6 +10,7 @@ from constants import STOCK_SYMBOL_COLUMN, STOCKS_SERVICE_ID, TABLE_NAME
 from main import run_pipeline
 import trade_ingestion.writer as writer
 from trade_ingestion.adapters.fidelity import parse_fidelity_csv_detailed
+from trade_ingestion.adapters.schwab import parse_schwab_csv_detailed
 from trade_ingestion.matcher import match_trades
 from trade_ingestion.models import CanonicalTrade
 
@@ -321,6 +322,57 @@ def test_write_trades_uses_column_mapping(monkeypatch: Any, tmp_path: Path) -> N
     assert 8 not in row  # DTE
     assert 9 not in row  # Current Stock Price
     assert 10 not in row  # Break Even Price
+
+
+def test_write_schwab_trades_preserves_formulas_and_reimport_dedup(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "Premium",
+        "C",
+        "Fees",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+        "Close Event ID",
+        "Profit/Loss",
+    ]
+    table = FakeTable(headers, [])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+
+    content = (
+        "Account Trade History\n"
+        "Exec Time,Side,Qty,Pos Effect,Symbol,Price,Net Price,Order #\n"
+        "03/01/2024 09:30:01,BUY,100,TO OPEN,AMD,150.00,999,O-1\n"
+        "03/01/2024 10:30:01,SELL,100,TO CLOSE,AMD,155.00,999,O-2\n"
+        "Cash Balance\n"
+        "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount\n"
+    )
+    trades = match_trades(parse_schwab_csv_detailed(content, account="Schwab IRA").events)
+
+    result = writer.write_trades_detailed(workbook_path, TABLE_NAME, trades)
+    repeated = writer.write_trades_detailed(workbook_path, TABLE_NAME, trades)
+
+    assert result.rows_written == 1
+    assert repeated.rows_written == 0
+    assert repeated.skipped_duplicates == 1
+    row = table.added_rows[0]
+    assert row[11] == "Schwab IRA"
+    assert isinstance(row[12], str) and row[12].startswith("schwab-")
+    assert isinstance(row[13], str) and row[13].startswith("schwab-")
+    assert 2 not in row  # Stock Symbol formula
+    assert 14 not in row  # Profit/Loss formula
 
 
 @pytest.mark.parametrize("cover_quantity", [4, 10])

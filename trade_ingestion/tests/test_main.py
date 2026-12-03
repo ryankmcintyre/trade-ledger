@@ -196,6 +196,10 @@ def test_run_pipeline_rejects_unsupported_broker(tmp_path: Path) -> None:
         )
 
 
+def test_schwab_adapter_is_registered() -> None:
+    assert "schwab" in main.ADAPTERS
+
+
 def test_run_pipeline_uses_explicit_account_when_provided(monkeypatch: Any, tmp_path: Path) -> None:
     csv_path = tmp_path / "input.csv"
     workbook_path = tmp_path / "ledger.xlsx"
@@ -513,3 +517,32 @@ def test_main_reports_symbol_parse_failure_details(
     assert "Warning:" in output
     assert "Symbol parse failed for record" in output
     assert "HON2270115C250" in output
+
+
+def test_main_reports_schwab_parse_warnings(
+    monkeypatch: Any, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        main,
+        "run_pipeline",
+        lambda **_kwargs: main.PipelineResult(
+            rows_ingested=1,
+            rows_skipped=0,
+            open_positions=1,
+            parse_warnings=[
+                "Cash Balance TRD row 8 had no unambiguous Account Trade History fill"
+            ],
+        ),
+    )
+
+    assert main.main(
+        [
+            "schwab",
+            str(tmp_path / "statement.csv"),
+            "--workbook",
+            str(tmp_path / "ledger.xlsx"),
+            "--table",
+            "Trades",
+        ]
+    ) == 0
+    assert "no unambiguous Account Trade History fill" in capsys.readouterr().out
