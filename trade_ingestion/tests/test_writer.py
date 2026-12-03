@@ -444,6 +444,39 @@ def test_lot_only_keys_preserve_distinct_closes_and_open_identity() -> None:
     assert writer._make_dedup_key(first, headers_with_close_id) in existing_with_close_id
 
 
+def test_write_trades_dedups_legacy_closed_row_with_blank_close_event_id(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Lot ID",
+        "Close Event ID",
+    ]
+    table = FakeTable(
+        headers,
+        [["SPY", date(2024, 1, 2), "B", 1.0, 3.0, date(2024, 1, 5), "lot-1", ""]],
+    )
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+
+    trade = _trade(lot_id="lot-1")
+    trade.close_event_id = "schwab-close-1"
+
+    result = writer.write_trades_detailed(workbook_path, TABLE_NAME, [trade])
+
+    assert result.rows_written == 0
+    assert result.skipped_duplicates == 1
+
+
 @pytest.mark.parametrize("cover_quantity", [4, 10])
 def test_write_trades_reconciles_short_stock_cover(
     monkeypatch: Any, tmp_path: Path, cover_quantity: int

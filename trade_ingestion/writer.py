@@ -167,6 +167,24 @@ def write_trades_detailed(
         seen_close_field_counts: Counter[str] = Counter()
 
         def key_is_duplicate(key: str, trade: CanonicalTrade) -> bool:
+            if (
+                ":close:" in key
+                and CLOSE_EVENT_ID_COLUMN in headers
+                and trade.lot_id
+            ):
+                if key in existing_keys:
+                    return True
+                fallback_key = _lot_close_fields_key(
+                    trade.lot_id,
+                    trade.close_date,
+                    trade.exit_price,
+                    trade.quantity,
+                )
+                seen_close_field_counts[fallback_key] += 1
+                return (
+                    seen_close_field_counts[fallback_key]
+                    <= existing_close_field_counts[fallback_key]
+                )
             if ":close-fields:" not in key or not trade.close_event_id:
                 return key in existing_keys
             seen_close_field_counts[key] += 1
@@ -525,10 +543,12 @@ def _make_dedup_key(trade: CanonicalTrade, headers: list[str]) -> str:
                 return f"{lot_key}:close:{canonical_close_event_id(trade.close_event_id)}"
             if not trade.close_event_id:
                 return lot_key
-            close_date = trade.close_date.isoformat() if trade.close_date else ""
-            exit_price = f"{trade.exit_price:g}" if trade.exit_price is not None else ""
-            quantity = f"{trade.quantity:g}"
-            return f"{lot_key}:close-fields:{close_date}:{exit_price}:{quantity}"
+            return _lot_close_fields_key(
+                trade.lot_id,
+                trade.close_date,
+                trade.exit_price,
+                trade.quantity,
+            )
         return lot_key
     if trade.close_date is not None or trade.exit_price is not None:
         key = _make_close_composite_dedup_key(trade)
@@ -1293,16 +1313,27 @@ def _existing_dedup_keys(table: Any, headers: list[str]) -> set[str]:
 def _existing_lot_close_field_counts(
     headers: list[str], rows: list[list[Any]]
 ) -> Counter[str]:
-    """Count identical lot close rows for workbooks without Close Event ID."""
-    if LOT_ID_COLUMN not in headers or CLOSE_EVENT_ID_COLUMN in headers:
+    """Count identical lot closes whose persisted Close Event ID is unavailable."""
+    if LOT_ID_COLUMN not in headers:
         return Counter()
     lot_index = headers.index(LOT_ID_COLUMN)
     quantity_index = headers.index("C") if "C" in headers else None
     close_date_index = headers.index("Close Date") if "Close Date" in headers else None
     exit_price_index = headers.index("Exit Price") if "Exit Price" in headers else None
+    close_event_index = (
+        headers.index(CLOSE_EVENT_ID_COLUMN)
+        if CLOSE_EVENT_ID_COLUMN in headers
+        else None
+    )
     counts: Counter[str] = Counter()
     for row in rows:
         if lot_index >= len(row) or row[lot_index] in (None, ""):
+            continue
+        if (
+            close_event_index is not None
+            and close_event_index < len(row)
+            and row[close_event_index] not in (None, "")
+        ):
             continue
         close_date = (
             row[close_date_index]
@@ -1335,6 +1366,21 @@ def _existing_lot_close_field_counts(
         )
         counts[key] += 1
     return counts
+
+
+def _lot_close_fields_key(
+    lot_id: str,
+    close_date: date | None,
+    exit_price: float | None,
+    quantity: float,
+) -> str:
+    close_date_text = close_date.isoformat() if close_date else ""
+    exit_price_text = f"{exit_price:g}" if exit_price is not None else ""
+    quantity_text = f"{quantity:g}"
+    return (
+        f"{_LOT_ID_KEY_PREFIX}{lot_id}:close-fields:"
+        f"{close_date_text}:{exit_price_text}:{quantity_text}"
+    )
 
 
 def _row_date_isoformat(value: Any) -> str:
