@@ -509,12 +509,15 @@ def _make_dedup_key(trade: CanonicalTrade, headers: list[str]) -> str:
     """
     if LOT_ID_COLUMN in headers and trade.lot_id:
         lot_key = f"{_LOT_ID_KEY_PREFIX}{trade.lot_id}"
-        if (
-            CLOSE_EVENT_ID_COLUMN in headers
-            and trade.close_event_id
-            and (trade.close_date is not None or trade.exit_price is not None)
-        ):
-            return f"{lot_key}:close:{canonical_close_event_id(trade.close_event_id)}"
+        if trade.close_date is not None or trade.exit_price is not None:
+            if CLOSE_EVENT_ID_COLUMN in headers and trade.close_event_id:
+                return f"{lot_key}:close:{canonical_close_event_id(trade.close_event_id)}"
+            if not trade.close_event_id:
+                return lot_key
+            close_date = trade.close_date.isoformat() if trade.close_date else ""
+            exit_price = f"{trade.exit_price:g}" if trade.exit_price is not None else ""
+            quantity = f"{trade.quantity:g}"
+            return f"{lot_key}:close-fields:{close_date}:{exit_price}:{quantity}"
         return lot_key
     if trade.close_date is not None or trade.exit_price is not None:
         key = _make_close_composite_dedup_key(trade)
@@ -1161,9 +1164,10 @@ def _existing_dedup_keys(table: Any, headers: list[str]) -> set[str]:
     close_event_index = (
         headers.index(CLOSE_EVENT_ID_COLUMN) if CLOSE_EVENT_ID_COLUMN in headers else None
     )
+    quantity_index = headers.index("C") if "C" in headers else None
     for row in rows:
         if lot_id_index is not None and lot_id_index < len(row) and row[lot_id_index] not in (None, ""):
-            key = f"{_LOT_ID_KEY_PREFIX}{row[lot_id_index]}"
+            lot_key = f"{_LOT_ID_KEY_PREFIX}{row[lot_id_index]}"
             event_id = (
                 row[close_event_index]
                 if close_event_index is not None and close_event_index < len(row)
@@ -1182,8 +1186,27 @@ def _existing_dedup_keys(table: Any, headers: list[str]) -> set[str]:
             if event_id not in (None, "") and (
                 close_date_val not in (None, "") or exit_price_val not in (None, "")
             ):
-                key = f"{key}:close:{canonical_close_event_id(str(event_id))}"
-            values.add(key)
+                values.add(
+                    f"{lot_key}:close:{canonical_close_event_id(str(event_id))}"
+                )
+            elif close_date_val not in (None, "") or exit_price_val not in (None, ""):
+                close_date = _row_date_isoformat(close_date_val)
+                exit_price = ""
+                if exit_price_val not in (None, ""):
+                    try:
+                        exit_price = f"{float(exit_price_val):g}"
+                    except (TypeError, ValueError):
+                        exit_price = str(exit_price_val)
+                quantity = ""
+                if quantity_index is not None and quantity_index < len(row):
+                    try:
+                        quantity = f"{float(row[quantity_index]):g}"
+                    except (TypeError, ValueError):
+                        quantity = str(row[quantity_index] or "")
+                values.add(
+                    f"{lot_key}:close-fields:{close_date}:{exit_price}:{quantity}"
+                )
+            values.add(lot_key)
             continue
 
         parts: list[str] = []

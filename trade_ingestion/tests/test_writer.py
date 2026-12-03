@@ -381,6 +381,61 @@ def test_write_schwab_trades_preserves_formulas_and_reimport_dedup(
     assert 14 not in row  # Profit/Loss formula
 
 
+def test_lot_only_keys_preserve_distinct_closes_and_open_identity() -> None:
+    first = _trade(lot_id="lot-1", quantity=1.0)
+    first.close_event_id = "close-1"
+    second = _trade(lot_id="lot-1", quantity=1.0)
+    second.exit_price = 4.0
+    second.close_event_id = "close-2"
+    headers = ["Stock", "Open Date", "B/S", "C", "Exit Price", "Close Date", "Lot ID"]
+
+    assert writer._make_dedup_key(first, headers) != writer._make_dedup_key(
+        second, headers
+    )
+
+    table = FakeTable(
+        headers,
+        [
+            [
+                "SPY",
+                date(2024, 1, 2),
+                "B",
+                1.0,
+                3.0,
+                date(2024, 1, 5),
+                "lot-1",
+            ]
+        ],
+    )
+    existing = writer._existing_dedup_keys(table, headers)
+
+    assert "lotid:lot-1" in existing
+    assert writer._make_dedup_key(first, headers) in existing
+
+    headers_with_close_id = headers + ["Close Event ID"]
+    first.close_event_id = "close-1"
+    table_with_close_id = FakeTable(
+        headers_with_close_id,
+        [
+            [
+                "SPY",
+                date(2024, 1, 2),
+                "B",
+                1.0,
+                3.0,
+                date(2024, 1, 5),
+                "lot-1",
+                "close-1",
+            ]
+        ],
+    )
+    existing_with_close_id = writer._existing_dedup_keys(
+        table_with_close_id, headers_with_close_id
+    )
+    assert "lotid:lot-1" in existing_with_close_id
+    assert writer._make_dedup_key(first, headers_with_close_id) in existing_with_close_id
+
+
 @pytest.mark.parametrize("cover_quantity", [4, 10])
 def test_write_trades_reconciles_short_stock_cover(
     monkeypatch: Any, tmp_path: Path, cover_quantity: int
