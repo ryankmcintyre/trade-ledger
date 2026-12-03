@@ -112,6 +112,11 @@ def make_trade_id(trade: CanonicalTrade) -> str:
     return f"{date_str}|{trade.symbol}|{side}|{quantity}"
 
 
+def canonical_close_event_id(value: str) -> str:
+    """Canonicalize the pipe-joined fill IDs used by existing workbooks."""
+    return "|".join(sorted(value.strip().split("|")))
+
+
 def make_fallback_lot_id(
     *,
     trade_date: date,

@@ -6,7 +6,7 @@ from datetime import date
 from typing import Deque
 
 from constants import COMMON_STOCK_SIDE, SHORT_SIDE, UNDERLYING_DISPLAY_MAP
-from trade_ingestion.models import CanonicalTrade, OpenLot, RawEvent
+from trade_ingestion.models import CanonicalTrade, OpenLot, RawEvent, canonical_close_event_id
 
 MATCH_EPSILON = 1e-9
 STATUS_OPEN = "Open"
@@ -68,7 +68,7 @@ def match_trades_with_summary(events: list[RawEvent]) -> MatchResult:
                 close_date=_resolve_close_date(event),
                 split_suffix=None,
                 status=_resolve_trade_status(event.effect, is_open=False),
-                close_event_id=event.lot_id,
+                close_event_id=canonical_close_event_id(event.lot_id),
             )
             results.append(trade)
 
@@ -294,5 +294,5 @@ def _make_orphan_close(event: RawEvent, quantity: float, fees: float | None, *, 
         account=event.account,
         stock=_resolve_stock(event.underlying),
         status=status,
-        close_event_id=event.lot_id,
+        close_event_id=canonical_close_event_id(event.lot_id),
     )
