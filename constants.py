@@ -19,9 +19,14 @@ STOCK_FIELD_NAME = "stock"
 # duplicate.
 LOT_ID_COLUMN = "Lot ID"
 
+# Optional workbook column holding the identity of the close event, independent
+# from the opening lot's Lot ID.
+CLOSE_EVENT_ID_COLUMN = "Close Event ID"
+
 # Mapping from CanonicalTrade field names to workbook column headers.
 FIELD_TO_COLUMN: dict[str, str] = {
     "lot_id": LOT_ID_COLUMN,
+    "close_event_id": CLOSE_EVENT_ID_COLUMN,
     "stock": "Stock",
     "open_date": "Open Date",
     "exp_date": "Exp Date",

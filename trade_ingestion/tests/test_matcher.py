@@ -52,6 +52,7 @@ def test_match_trades_full_close() -> None:
     assert trade.fees == pytest.approx(0.3)
     assert trade.stock == "SPY"
     assert trade.status == "Closed"
+    assert trade.close_event_id == "close-1"
 
 
 def test_match_trades_partial_close_produces_matched_and_open_rows() -> None:
@@ -115,6 +116,7 @@ def test_match_trades_orphan_close_creates_close_only_row() -> None:
     assert trade.close_date == date(2024, 1, 3)
     assert trade.quantity == 1.0
     assert trade.stock == "SPY"
+    assert trade.close_event_id == "close-1"
 
 
 @pytest.mark.parametrize("opening_side", ["B", "S"])

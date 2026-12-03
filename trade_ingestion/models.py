@@ -44,6 +44,7 @@ class CanonicalTrade:
     account: str
     stock: str  # Display value for Column A (ticker or display name from UNDERLYING_DISPLAY_MAP)
     status: str | None = None
+    close_event_id: str | None = None
 
     def __post_init__(self) -> None:
         self.call_or_put = normalize_option_type(self.call_or_put)
@@ -109,6 +110,11 @@ def make_trade_id(trade: CanonicalTrade) -> str:
     date_str = trade.open_date.isoformat() if trade.open_date else "no-open"
     side = trade.side or ""
     return f"{date_str}|{trade.symbol}|{side}|{quantity}"
+
+
+def canonical_close_event_id(value: str) -> str:
+    """Canonicalize the pipe-joined fill IDs used by existing workbooks."""
+    return "|".join(sorted(value.strip().split("|")))
 
 
 def make_fallback_lot_id(

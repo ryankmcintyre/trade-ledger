@@ -88,6 +88,10 @@ Ingested 12 trade rows to /Users/ryan/trades/ledger.xlsx [tbl_trades]; skipped 3
 - **Skipped** — rows already present in the workbook (deduplicated by Lot ID when the workbook has that column, else a composite key: Stock + Open Date + B/S + Quantity + Strike Price)
 - **Open positions** — trades with no matching close event in the imported file (written as open rows with blank `exit_price` and `close_date`)
 
+When the CSV contains a close without its opening trade, the writer reconciles it against the oldest matching open workbook lot. If the lot is larger, it splits out the closed quantity and leaves the rest open. If the oldest lot is too small, the CLI reports the close for manual review without changing the open lots.
+
+The optional `Close Event ID` column in `tbl_trades` makes reimports recognizable even when the same fills appear in a different CSV order. It is separate from the opening `Lot ID` and is never added automatically. When a row has no close event ID, the writer checks the existing close fields and uses `Lot ID` as the close identity only if the row has no opening date. Ambiguous matches are reported for manual review.
+
 ---
 
 ## Supported brokers
@@ -135,7 +139,9 @@ To export from Fidelity: **Accounts & Trade → Activity & Orders → History** 
 1. The adapter parses the CSV into a list of raw trade events (one buy or sell per row).
 2. Same-day events for the same symbol/side/effect are pre-aggregated (weighted-average pricing, summed quantities).
 3. The matcher pairs open and close events FIFO within each `(account, symbol, side)` group into complete trade rows. Partial closes produce two rows: one matched, one remaining open. Sells without a matching open produce close-only rows.
-4. The writer locates the Excel table named by `--table`, reads existing rows to skip duplicates — keyed by Lot ID when the workbook has that column (the primary dedup discriminator), else a composite key: Stock + Open Date + B/S + Quantity + Strike Price, where the ticker is taken from the resolved `Stock Symbol` column — then appends new rows.
+4. The writer locates the Excel table named by `--table`, reads existing rows to skip duplicates — keyed by Lot ID when the workbook has that column (the primary dedup discriminator), else a composite key: Stock + Open Date + B/S + Quantity + Strike Price, where the ticker is taken from the resolved `Stock Symbol` column — then appends new rows. Close-only trades are reconciled FIFO against matching open workbook rows, splitting across lots as needed; any excess is written as a close-only row. Opening and closing fees are apportioned by quantity.
+
+   For re-imports of a close split across workbook rows, the writer infers a prior close from the contract, account, close date, exit price and combined quantity. The workbook does not persist a separate close-event ID on in-place updates, so separate closes with identical identifying fields can be ambiguous.
 5. Each new Column A ("Stock") cell is converted to the Excel **Stocks linked data type**, because the workbook derives `Stock Symbol` and `Current Stock Price` from `_FV(A, ...)` formulas that only accept a rich value — a plain ticker string leaves those columns unresolved.
 6. Formula-driven columns are never written — they remain owned by Excel.
 

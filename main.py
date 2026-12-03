@@ -26,6 +26,7 @@ class PipelineResult:
     failed_conversions: list[str] = field(default_factory=list)
     conversion_failures: list[ConversionFailure] = field(default_factory=list)
     symbol_failures: list[ResolutionFailure] = field(default_factory=list)
+    unreconciled_closes: list[tuple[CanonicalTrade, str]] = field(default_factory=list)
 
 
 def run_pipeline(
@@ -65,6 +66,7 @@ def run_pipeline(
         failed_conversions=write_result.failed_conversions,
         conversion_failures=write_result.conversion_failures,
         symbol_failures=parse_result.symbol_failures,
+        unreconciled_closes=write_result.unreconciled_closes,
     )
 
 
@@ -166,6 +168,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"skipped {result.rows_skipped} ignored or duplicate rows; "
         f"left {result.open_positions} {open_label} unmatched"
     )
+    for trade, reason in result.unreconciled_closes:
+        print(
+            f"Warning: Unreconciled close for {trade.symbol} ({trade.account}, "
+            f"{trade.close_date}, quantity {trade.quantity:g}): {reason}. Review manually."
+        )
     if result.symbol_failures:
         row_count = len(result.symbol_failures)
         row_label = "row" if row_count == 1 else "rows"

@@ -4,11 +4,12 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Literal, TypeVar
 
 import xlwings as xw
 
 from constants import (
+    CLOSE_EVENT_ID_COLUMN,
     DEDUP_COLUMNS,
     FIELD_TO_COLUMN,
     LINKED_DATA_TYPE_CULTURE,
@@ -18,7 +19,7 @@ from constants import (
     STOCKS_SERVICE_ID,
     TABLE_NAME,
 )
-from trade_ingestion.models import CanonicalTrade, make_trade_id
+from trade_ingestion.models import CanonicalTrade, canonical_close_event_id, make_trade_id
 from trade_ingestion.retry import resolve_with_retry
 
 try:  # pragma: no cover - pywin32 is only importable on Windows
@@ -133,6 +134,7 @@ class WriteResult:
     failed_conversions: list[str]
     conversion_failures: list[ConversionFailure] = field(default_factory=list)
     skipped_duplicates: int = 0
+    unreconciled_closes: list[tuple[CanonicalTrade, str]] = field(default_factory=list)
 
 
 def write_trades(
@@ -156,6 +158,8 @@ def write_trades_detailed(
         table, sheet = _find_table_and_sheet(workbook, table_name)
         headers = _table_headers(table)
         existing_keys = _existing_dedup_keys(table, headers)
+        data_range = getattr(table, "DataBodyRange", None)
+        initial_rows = _normalize_table_rows(data_range.Value, len(headers)) if data_range is not None else []
 
         # Build column position map for writable fields
         header_positions: dict[str, int] = {}
@@ -166,10 +170,47 @@ def write_trades_detailed(
         pending: list[CanonicalTrade] = []
         updated_rows = 0
         skipped_duplicates = 0
+        unreconciled_closes: list[tuple[CanonicalTrade, str]] = []
+        processed_closes: set[tuple[Any, ...]] = set()
+        close_event_quantities: dict[tuple[str, str, str, str | None], float] = {}
+        for close_trade in trades:
+            close_event_key = _close_event_key(close_trade)
+            if close_event_key is not None:
+                close_event_quantities[close_event_key] = (
+                    close_event_quantities.get(close_event_key, 0.0)
+                    + close_trade.quantity
+                )
         for trade in trades:
+            close_only = trade.open_date is None and (trade.close_date is not None or trade.exit_price is not None)
+            event_key = _close_event_key(trade)
+            if event_key is not None:
+                trade = replace(trade, close_event_id=event_key[0])
+            if close_only or (event_key is not None and CLOSE_EVENT_ID_COLUMN in headers):
+                expected_quantity = close_event_quantities[event_key] if event_key is not None else trade.quantity
+                duplicate_status = _existing_close_status(
+                    headers, trade, initial_rows, expected_quantity=expected_quantity,
+                )
+                if duplicate_status == "duplicate":
+                    skipped_duplicates += 1
+                    continue
+                if duplicate_status == "ambiguous":
+                    unreconciled_closes.append((trade, "existing close rows do not identify a unique, complete match"))
+                    continue
+            if close_only:
+                identity = (trade.close_event_id, trade.account, trade.symbol, trade.side,
+                            trade.quantity, trade.close_date, trade.exit_price)
+                if identity in processed_closes:
+                    skipped_duplicates += 1
+                    continue
+                processed_closes.add(identity)
             match = _find_existing_row_to_update(table, headers, trade)
             if match is not None:
                 row_index, row = match
+                if close_only:
+                    quantity = _row_quantity(row, headers)
+                    if quantity is None or not (abs(quantity) + MATCH_EPSILON >= abs(trade.quantity)):
+                        unreconciled_closes.append((trade, "oldest eligible open lot cannot cover the close quantity"))
+                        continue
                 remaining_quantity = _remaining_open_quantity(row, headers, trade.quantity)
                 if remaining_quantity is None and trade.open_date is None:
                     key = _make_dedup_key(
@@ -303,12 +344,14 @@ def write_trades_detailed(
                 row_values[open_date_index - 1] = trade.open_date
             rows.insert(insertion_position - 1, row_values)
 
-        _call_with_com_retry(workbook.save)
+        if pending or updated_rows:
+            _call_with_com_retry(workbook.save)
         return WriteResult(
             rows_written=len(pending) + updated_rows,
             skipped_duplicates=skipped_duplicates,
             failed_conversions=failed_conversions,
             conversion_failures=conversion_failures,
+            unreconciled_closes=unreconciled_closes,
         )
     finally:
         if not was_open:
@@ -461,14 +504,35 @@ def _make_dedup_key(trade: CanonicalTrade, headers: list[str]) -> str:
     workbooks/rows written before the Lot ID column existed. Close events
     (trades carrying a Close Date/Exit Price — including a partial-close split
     merged with its open row's fields) additionally include close-side
-    discriminators, so that two distinct close tickets against the same open
-    lot (e.g. equal quantities closed on different dates) never collide.
+    discriminators, including the Close Event ID when it can be persisted, so
+    identical-looking closes against the same open lot can remain distinct.
     """
     if LOT_ID_COLUMN in headers and trade.lot_id:
         return f"{_LOT_ID_KEY_PREFIX}{trade.lot_id}"
     if trade.close_date is not None or trade.exit_price is not None:
-        return _make_close_composite_dedup_key(trade)
+        key = _make_close_composite_dedup_key(trade)
+        if CLOSE_EVENT_ID_COLUMN in headers and trade.close_event_id:
+            return _with_close_event_identity(
+                key,
+                trade.close_event_id,
+                trade.account if "Account" in headers else "",
+                trade.exp_date if "Exp Date" in headers else None,
+                trade.call_or_put if "Call or Put" in headers else None,
+            )
+        return key
     return _make_composite_dedup_key(trade)
+
+
+def _with_close_event_identity(
+    key: str, event_id: str, account: Any, expiry: Any, option_type: Any,
+) -> str:
+    identity = (
+        canonical_close_event_id(event_id),
+        str(account or "").strip(),
+        _row_date_isoformat(expiry),
+        str(option_type or "").strip().casefold(),
+    )
+    return f"close-event:{identity!r}:{key}"
 
 
 def _make_composite_dedup_key(trade: CanonicalTrade) -> str:
@@ -504,6 +568,90 @@ def _make_close_composite_dedup_key(trade: CanonicalTrade) -> str:
     return f"{base}|{close_date}|{exit_price}"
 
 
+def _close_event_key(trade: CanonicalTrade) -> tuple[str, str, str, str | None] | None:
+    if trade.close_date is None and trade.exit_price is None:
+        return None
+    value = trade.close_event_id or (trade.lot_id if trade.open_date is None else "")
+    if not value:
+        return None
+    return canonical_close_event_id(value), trade.account, trade.symbol, trade.side
+
+
+def _existing_close_status(
+    headers: list[str],
+    trade: CanonicalTrade,
+    rows: list[list[Any]],
+    *,
+    expected_quantity: float,
+) -> Literal["new", "duplicate", "ambiguous"]:
+    if "Close Date" not in headers or "Exit Price" not in headers:
+        return "new"
+    col_indices = {name: headers.index(name) if name in headers else None for name in DEDUP_COLUMNS}
+    symbol_index = headers.index(STOCK_SYMBOL_COLUMN) if STOCK_SYMBOL_COLUMN in headers else None
+    account_index = headers.index("Account") if "Account" in headers else None
+    close_index = headers.index("Close Date")
+    exit_index = headers.index("Exit Price")
+    # All allocations of an event share its contract, not its opening lot.
+    scope = replace(trade, open_date=None)
+    candidates = _filter_candidates_by_option_fields([
+        (index, row) for index, row in enumerate(rows)
+        if _row_has_close_values(row, headers) and _row_matches_trade(
+            row, headers, scope, col_indices, symbol_index, account_index, require_capacity=False
+        )
+    ], headers, scope)
+    close_date = trade.close_date.isoformat() if trade.close_date is not None else ""
+
+    def matches_close_fields(row: list[Any]) -> bool:
+        if close_index >= len(row) or exit_index >= len(row):
+            return False
+        if _row_date_isoformat(row[close_index]) != close_date:
+            return False
+        if trade.exit_price is None:
+            return row[exit_index] in (None, "")
+        try:
+            return abs(float(row[exit_index]) - trade.exit_price) <= MATCH_EPSILON
+        except (TypeError, ValueError):
+            return False
+
+    legacy_rows = [row for _, row in candidates if matches_close_fields(row)]
+    if trade.close_event_id and CLOSE_EVENT_ID_COLUMN in headers:
+        close_event_index = headers.index(CLOSE_EVENT_ID_COLUMN)
+        event_candidates = [
+            row for _, row in candidates
+            if close_event_index < len(row)
+            and canonical_close_event_id(str(row[close_event_index] or "")) == trade.close_event_id
+        ]
+        if event_candidates:
+            quantities = [_row_quantity(row, headers) for row in event_candidates]
+            if (
+                all(matches_close_fields(row) for row in event_candidates)
+                and all(quantity is not None for quantity in quantities)
+                and abs(sum(quantity for quantity in quantities if quantity is not None) - expected_quantity)
+                <= MATCH_EPSILON
+            ):
+                return "duplicate"
+            return "ambiguous"
+        legacy_rows = [
+            row for row in legacy_rows
+            if close_event_index >= len(row) or not str(row[close_event_index] or "").strip()
+        ]
+    if trade.close_event_id and LOT_ID_COLUMN in headers and "Open Date" in headers:
+        lot_index = headers.index(LOT_ID_COLUMN)
+        open_index = headers.index("Open Date")
+        # A Lot ID on a row with an opening date may identify the opening fill.
+        legacy_rows = [
+            row for row in legacy_rows
+            if open_index >= len(row) or row[open_index] not in (None, "")
+            or lot_index >= len(row) or not str(row[lot_index] or "").strip()
+            or canonical_close_event_id(str(row[lot_index])) == trade.close_event_id
+        ]
+    if trade.open_date is not None or not legacy_rows:
+        return "new"
+    if len(legacy_rows) == 1 and _is_exact_quantity_match(legacy_rows[0], headers, expected_quantity):
+        return "duplicate"
+    return "ambiguous"
+
+
 def _find_existing_row_to_update(
     table: Any, headers: list[str], trade: CanonicalTrade
 ) -> tuple[int, list[Any]] | None:
@@ -520,7 +668,7 @@ def _find_existing_row_to_update(
         return None
 
     data_range = getattr(table, "DataBodyRange", None)
-    rows = _normalize_table_rows(data_range.Value, len(headers))
+    rows = _normalize_table_rows(data_range.Value, len(headers)) if data_range is not None else []
     if not rows:
         return None
 
@@ -533,7 +681,10 @@ def _find_existing_row_to_update(
         if _row_has_close_values(row, headers):
             continue
 
-        if not _row_matches_trade(row, headers, trade, col_indices, symbol_index, account_index):
+        if not _row_matches_trade(
+            row, headers, trade, col_indices, symbol_index, account_index,
+            require_capacity=trade.open_date is not None,
+        ):
             continue
 
         candidates.append((row_index + 1, row))
@@ -545,16 +696,18 @@ def _find_existing_row_to_update(
     # option contracts (e.g. different expiries, or a put vs. a call) can both
     # reach this point sharing the same underlying/side/strike/quantity
     # profile. Narrow to rows whose option identifiers agree with the incoming
-    # trade *before* considering exact-quantity/uniqueness, so a same-quantity
-    # row for the wrong contract is never preferred over the correct contract
-    # (which may hold a different, larger quantity).
+    # trade before selecting a row.
     option_candidates = _filter_candidates_by_option_fields(candidates, headers, trade)
+    if not option_candidates:
+        return None
 
-    # An exact-quantity match is unambiguous even when a larger, partially-open
-    # row also satisfies the relaxed `row_quantity >= close_quantity` comparison
-    # in `_row_matches_trade` (e.g. rows open for 50 and 100 shares both "match"
-    # a 50-share close). Prefer the exact match so it closes outright instead of
-    # being folded into a partial-close split.
+    if trade.open_date is None:
+        # TODO: Without a broker open-lot reference, reconcile close-only trades
+        # FIFO; ties are resolved by table order.
+        return _fifo_earliest_candidate(option_candidates, headers)
+
+    # A trade with an open date identifies its lot more precisely; retain the
+    # exact-quantity preference for matches to that specific open.
     exact_candidates = [
         (idx, row) for idx, row in option_candidates if _is_exact_quantity_match(row, headers, trade.quantity)
     ]
@@ -729,6 +882,8 @@ def _row_matches_trade(
     col_indices: dict[str, int | None],
     symbol_index: int | None,
     account_index: int | None,
+    *,
+    require_capacity: bool = True,
 ) -> bool:
     stock_value = _row_ticker(row, col_indices.get("Stock"), symbol_index)
     trade_stock_value = str(trade.stock or trade.underlying or "").strip()
@@ -755,13 +910,10 @@ def _row_matches_trade(
                 row_quantity_value = float(row_quantity)
             except (TypeError, ValueError):
                 return False
-            # A row can reconcile a close whose quantity is less than or equal to
-            # the row's open quantity — e.g. two separate closing tickets against
-            # one larger open lot. A close quantity greater than what's open on
-            # the row can never be satisfied by it.
+            # Close-only FIFO checks capacity after selecting the oldest lot.
             if row_quantity_value * trade.quantity < 0:
                 return False
-            if abs(row_quantity_value) - abs(trade.quantity) < -MATCH_EPSILON:
+            if require_capacity and abs(row_quantity_value) - abs(trade.quantity) < -MATCH_EPSILON:
                 return False
 
     if account_index is not None and account_index < len(row):
@@ -784,6 +936,16 @@ def _row_matches_trade(
             except (TypeError, ValueError):
                 return False
             if abs(row_strike_value - float(trade.strike)) > 1e-9:
+                return False
+
+    if trade.open_date is None and trade.close_date is not None and "Open Date" in headers:
+        open_date_index = headers.index("Open Date")
+        if open_date_index < len(row):
+            try:
+                row_open_date = date.fromisoformat(_row_date_isoformat(row[open_date_index]))
+            except ValueError:
+                row_open_date = None
+            if row_open_date is not None and row_open_date > trade.close_date:
                 return False
 
     if trade.open_date is not None:
@@ -970,6 +1132,15 @@ def _existing_dedup_keys(table: Any, headers: list[str]) -> set[str]:
     lot_id_index = headers.index(LOT_ID_COLUMN) if LOT_ID_COLUMN in headers else None
     close_date_index = headers.index("Close Date") if "Close Date" in headers else None
     exit_price_index = headers.index("Exit Price") if "Exit Price" in headers else None
+    identity_columns = {
+        name: headers.index(name)
+        for name in (CLOSE_EVENT_ID_COLUMN, "Account", "Exp Date", "Call or Put")
+        if name in headers
+    }
+
+    def identity_value(row: list[Any], name: str) -> Any:
+        index = identity_columns.get(name)
+        return row[index] if index is not None and index < len(row) else None
 
     # Find column indices for dedup columns
     col_indices: dict[str, int | None] = {}
@@ -1025,7 +1196,8 @@ def _existing_dedup_keys(table: Any, headers: list[str]) -> set[str]:
                     exit_price_str = f"{float(exit_price_val):g}"
                 except (TypeError, ValueError):
                     exit_price_str = str(exit_price_val)
-            values.add(f"{key}|{close_date_str}|{exit_price_str}")
+            event_id = str(identity_value(row, CLOSE_EVENT_ID_COLUMN) or "").strip()
+            bases = [key]
 
             # A re-imported close ticket that never matches an open row (e.g.
             # because the row it originally reconciled is now fully closed and
@@ -1039,8 +1211,15 @@ def _existing_dedup_keys(table: Any, headers: list[str]) -> set[str]:
                 if parts[open_date_part_index]:
                     blank_open_parts = list(parts)
                     blank_open_parts[open_date_part_index] = ""
-                    blank_open_key = "|".join(blank_open_parts)
-                    values.add(f"{blank_open_key}|{close_date_str}|{exit_price_str}")
+                    bases.append("|".join(blank_open_parts))
+            for base in bases:
+                composite = f"{base}|{close_date_str}|{exit_price_str}"
+                if event_id:
+                    composite = _with_close_event_identity(
+                        composite, event_id, identity_value(row, "Account"),
+                        identity_value(row, "Exp Date"), identity_value(row, "Call or Put"),
+                    )
+                values.add(composite)
         else:
             values.add(key)
 
