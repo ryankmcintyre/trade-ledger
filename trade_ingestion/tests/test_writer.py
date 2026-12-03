@@ -324,8 +324,9 @@ def test_write_trades_uses_column_mapping(monkeypatch: Any, tmp_path: Path) -> N
     assert 10 not in row  # Break Even Price
 
 
+@pytest.mark.parametrize("has_close_event_id", [True, False])
 def test_write_schwab_trades_preserves_formulas_and_reimport_dedup(
-    monkeypatch: Any, tmp_path: Path
+    monkeypatch: Any, tmp_path: Path, has_close_event_id: bool
 ) -> None:
     workbook_path = tmp_path / "ledger.xlsx"
     workbook_path.write_text("placeholder", encoding="utf-8")
@@ -342,9 +343,10 @@ def test_write_schwab_trades_preserves_formulas_and_reimport_dedup(
         "Status",
         "Account",
         "Lot ID",
-        "Close Event ID",
-        "Profit/Loss",
     ]
+    if has_close_event_id:
+        headers.append("Close Event ID")
+    headers.append("Profit/Loss")
     table = FakeTable(headers, [])
     app = FakeApp([])
     book = FakeBook(str(workbook_path.resolve()), table, app)
@@ -356,7 +358,7 @@ def test_write_schwab_trades_preserves_formulas_and_reimport_dedup(
         "Exec Time,Side,Qty,Pos Effect,Symbol,Price,Net Price,Order #\n"
         "03/01/2024 09:30:01,BUY,200,TO OPEN,AMD,150.00,999,O-1\n"
         "03/01/2024 10:30:01,SELL,100,TO CLOSE,AMD,155.00,999,O-2\n"
-        "03/01/2024 11:30:01,SELL,100,TO CLOSE,AMD,156.00,999,O-3\n"
+        "03/01/2024 11:30:01,SELL,100,TO CLOSE,AMD,155.00,999,O-3\n"
         "Cash Balance\n"
         "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount\n"
     )
@@ -372,13 +374,19 @@ def test_write_schwab_trades_preserves_formulas_and_reimport_dedup(
     assert result.rows_written == 2
     assert repeated.rows_written == 0
     assert repeated.skipped_duplicates == 2
-    assert len({row[13] for row in table.added_rows}) == 2
+    if has_close_event_id:
+        assert len({row[13] for row in table.added_rows}) == 2
+    else:
+        assert len(table.added_rows) == 2
     row = table.added_rows[0]
     assert row[11] == "Schwab IRA"
     assert isinstance(row[12], str) and row[12].startswith("schwab-")
-    assert isinstance(row[13], str) and row[13].startswith("schwab-")
     assert row[2] == "AMD"  # populated by the workbook's Stock Symbol formula
-    assert 14 not in row  # Profit/Loss formula
+    if has_close_event_id:
+        assert isinstance(row[13], str) and row[13].startswith("schwab-")
+        assert 14 not in row  # Profit/Loss formula
+    else:
+        assert 13 not in row  # Profit/Loss formula
 
 
 def test_lot_only_keys_preserve_distinct_closes_and_open_identity() -> None:

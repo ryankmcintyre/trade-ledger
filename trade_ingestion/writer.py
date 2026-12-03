@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
@@ -160,6 +161,16 @@ def write_trades_detailed(
         existing_keys = _existing_dedup_keys(table, headers)
         data_range = getattr(table, "DataBodyRange", None)
         initial_rows = _normalize_table_rows(data_range.Value, len(headers)) if data_range is not None else []
+        existing_close_field_counts = _existing_lot_close_field_counts(
+            headers, initial_rows
+        )
+        seen_close_field_counts: Counter[str] = Counter()
+
+        def key_is_duplicate(key: str, trade: CanonicalTrade) -> bool:
+            if ":close-fields:" not in key or not trade.close_event_id:
+                return key in existing_keys
+            seen_close_field_counts[key] += 1
+            return seen_close_field_counts[key] <= existing_close_field_counts[key]
 
         # Build column position map for writable fields
         header_positions: dict[str, int] = {}
@@ -216,7 +227,7 @@ def write_trades_detailed(
                     key = _make_dedup_key(
                         _merge_open_fields_from_row(trade, row, headers), headers
                     )
-                    if key in existing_keys:
+                    if key_is_duplicate(key, trade):
                         skipped_duplicates += 1
                         continue
                 if remaining_quantity is not None and abs(remaining_quantity) > MATCH_EPSILON:
@@ -236,7 +247,7 @@ def write_trades_detailed(
                         split_trade = replace(split_trade, fees=(split_trade.fees or 0.0) + close_fee_share)
 
                     key = _make_dedup_key(split_trade, headers)
-                    if key in existing_keys:
+                    if key_is_duplicate(key, split_trade):
                         # Already reconciled in a previous run/import — re-importing the
                         # same closing ticket must not shrink the (already-shrunk) open
                         # row a second time.
@@ -278,7 +289,7 @@ def write_trades_detailed(
                 continue
 
             key = _make_dedup_key(trade, headers)
-            if key in existing_keys:
+            if key_is_duplicate(key, trade):
                 skipped_duplicates += 1
                 continue
             pending.append(trade)
@@ -1277,6 +1288,53 @@ def _existing_dedup_keys(table: Any, headers: list[str]) -> set[str]:
             values.add(key)
 
     return values
+
+
+def _existing_lot_close_field_counts(
+    headers: list[str], rows: list[list[Any]]
+) -> Counter[str]:
+    """Count identical lot close rows for workbooks without Close Event ID."""
+    if LOT_ID_COLUMN not in headers or CLOSE_EVENT_ID_COLUMN in headers:
+        return Counter()
+    lot_index = headers.index(LOT_ID_COLUMN)
+    quantity_index = headers.index("C") if "C" in headers else None
+    close_date_index = headers.index("Close Date") if "Close Date" in headers else None
+    exit_price_index = headers.index("Exit Price") if "Exit Price" in headers else None
+    counts: Counter[str] = Counter()
+    for row in rows:
+        if lot_index >= len(row) or row[lot_index] in (None, ""):
+            continue
+        close_date = (
+            row[close_date_index]
+            if close_date_index is not None and close_date_index < len(row)
+            else None
+        )
+        exit_price = (
+            row[exit_price_index]
+            if exit_price_index is not None and exit_price_index < len(row)
+            else None
+        )
+        if close_date in (None, "") and exit_price in (None, ""):
+            continue
+        close_date_text = _row_date_isoformat(close_date)
+        exit_price_text = ""
+        if exit_price not in (None, ""):
+            try:
+                exit_price_text = f"{float(exit_price):g}"
+            except (TypeError, ValueError):
+                exit_price_text = str(exit_price)
+        quantity_text = ""
+        if quantity_index is not None and quantity_index < len(row):
+            try:
+                quantity_text = f"{float(row[quantity_index]):g}"
+            except (TypeError, ValueError):
+                quantity_text = str(row[quantity_index] or "")
+        key = (
+            f"{_LOT_ID_KEY_PREFIX}{row[lot_index]}:close-fields:"
+            f"{close_date_text}:{exit_price_text}:{quantity_text}"
+        )
+        counts[key] += 1
+    return counts
 
 
 def _row_date_isoformat(value: Any) -> str:
