@@ -362,6 +362,10 @@ def test_write_schwab_trades_preserves_formulas_and_reimport_dedup(
     trades = match_trades(parse_schwab_csv_detailed(content, account="Schwab IRA").events)
 
     result = writer.write_trades_detailed(workbook_path, TABLE_NAME, trades)
+    table.DataBodyRange.Value = [
+        [_row_value(row, index) for index in range(1, len(headers) + 1)]
+        for row in table.DataBodyRange.Value
+    ]
     repeated = writer.write_trades_detailed(workbook_path, TABLE_NAME, trades)
 
     assert result.rows_written == 1
@@ -371,7 +375,7 @@ def test_write_schwab_trades_preserves_formulas_and_reimport_dedup(
     assert row[11] == "Schwab IRA"
     assert isinstance(row[12], str) and row[12].startswith("schwab-")
     assert isinstance(row[13], str) and row[13].startswith("schwab-")
-    assert 2 not in row  # Stock Symbol formula
+    assert row[2] == "AMD"  # populated by the workbook's Stock Symbol formula
     assert 14 not in row  # Profit/Loss formula
 
 

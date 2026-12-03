@@ -54,6 +54,7 @@ class _CashRecord:
     symbol: str
     price: float
     fees: float
+    reference: str
     key: tuple[object, ...]
     description: str
 
@@ -443,6 +444,7 @@ def _parse_cash_row(
         symbol,
         price,
         expected_fee,
+        _get(row, columns, ("ref #", "reference #", "reference number", "transaction id")),
         key,
         description,
     )
@@ -524,6 +526,13 @@ def _correlate_fees(fills: list[_TradeFill], records: list[_CashRecord]) -> list
             continue
         for fill, record in zip(matched_fills, candidates):
             fill.event.fees = record.fees
+            if not fill.reference and record.reference:
+                fill.reference = record.reference
+            if (
+                fill.event.execution_time is not None
+                and fill.event.execution_time.second == 0
+            ):
+                fill.event.execution_time = record.execution_time
             reconciled_record_ids.add(id(record))
 
     for record in records:
@@ -580,6 +589,8 @@ def _description_contains_expiration(description: str, expiration: date) -> bool
         expiration.strftime("%b %d %Y").upper(),
         expiration.strftime("%d %b %y").upper(),
         expiration.strftime("%d %b %Y").upper(),
+        expiration.strftime("%d%b%y").upper(),
+        expiration.strftime("%d%b%Y").upper(),
     }
     normalized = " ".join(description.upper().split())
     return any(candidate in normalized for candidate in candidates)
