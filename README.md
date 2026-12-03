@@ -90,7 +90,7 @@ Ingested 12 trade rows to /Users/ryan/trades/ledger.xlsx [tbl_trades]; skipped 3
 
 When the CSV contains a close without its opening trade, the writer reconciles it against the oldest matching open workbook lot. If the lot is larger, it splits out the closed quantity and leaves the rest open. If the oldest lot is too small, the CLI reports the close for manual review without changing the open lots.
 
-The optional `Close Event ID` column in `tbl_trades` makes reimports recognizable even when the same fills appear in a different CSV order. It is separate from the opening `Lot ID` and is never added automatically. Without it, the writer checks the existing close fields and reports ambiguous matches for manual review.
+The optional `Close Event ID` column in `tbl_trades` makes reimports recognizable even when the same fills appear in a different CSV order. It is separate from the opening `Lot ID` and is never added automatically. When a row has no close event ID, the writer checks the existing close fields and uses `Lot ID` as the close identity only if the row has no opening date. Ambiguous matches are reported for manual review.
 
 ---
 

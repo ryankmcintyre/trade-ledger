@@ -504,14 +504,35 @@ def _make_dedup_key(trade: CanonicalTrade, headers: list[str]) -> str:
     workbooks/rows written before the Lot ID column existed. Close events
     (trades carrying a Close Date/Exit Price — including a partial-close split
     merged with its open row's fields) additionally include close-side
-    discriminators, so that two distinct close tickets against the same open
-    lot (e.g. equal quantities closed on different dates) never collide.
+    discriminators, including the Close Event ID when it can be persisted, so
+    identical-looking closes against the same open lot can remain distinct.
     """
     if LOT_ID_COLUMN in headers and trade.lot_id:
         return f"{_LOT_ID_KEY_PREFIX}{trade.lot_id}"
     if trade.close_date is not None or trade.exit_price is not None:
-        return _make_close_composite_dedup_key(trade)
+        key = _make_close_composite_dedup_key(trade)
+        if CLOSE_EVENT_ID_COLUMN in headers and trade.close_event_id:
+            return _with_close_event_identity(
+                key,
+                trade.close_event_id,
+                trade.account if "Account" in headers else "",
+                trade.exp_date if "Exp Date" in headers else None,
+                trade.call_or_put if "Call or Put" in headers else None,
+            )
+        return key
     return _make_composite_dedup_key(trade)
+
+
+def _with_close_event_identity(
+    key: str, event_id: str, account: Any, expiry: Any, option_type: Any,
+) -> str:
+    identity = (
+        canonical_close_event_id(event_id),
+        str(account or "").strip(),
+        _row_date_isoformat(expiry),
+        str(option_type or "").strip().casefold(),
+    )
+    return f"close-event:{identity!r}:{key}"
 
 
 def _make_composite_dedup_key(trade: CanonicalTrade) -> str:
@@ -613,6 +634,16 @@ def _existing_close_status(
         legacy_rows = [
             row for row in legacy_rows
             if close_event_index >= len(row) or not str(row[close_event_index] or "").strip()
+        ]
+    if trade.close_event_id and LOT_ID_COLUMN in headers and "Open Date" in headers:
+        lot_index = headers.index(LOT_ID_COLUMN)
+        open_index = headers.index("Open Date")
+        # A Lot ID on a row with an opening date may identify the opening fill.
+        legacy_rows = [
+            row for row in legacy_rows
+            if open_index >= len(row) or row[open_index] not in (None, "")
+            or lot_index >= len(row) or not str(row[lot_index] or "").strip()
+            or canonical_close_event_id(str(row[lot_index])) == trade.close_event_id
         ]
     if trade.open_date is not None or not legacy_rows:
         return "new"
@@ -1101,6 +1132,15 @@ def _existing_dedup_keys(table: Any, headers: list[str]) -> set[str]:
     lot_id_index = headers.index(LOT_ID_COLUMN) if LOT_ID_COLUMN in headers else None
     close_date_index = headers.index("Close Date") if "Close Date" in headers else None
     exit_price_index = headers.index("Exit Price") if "Exit Price" in headers else None
+    identity_columns = {
+        name: headers.index(name)
+        for name in (CLOSE_EVENT_ID_COLUMN, "Account", "Exp Date", "Call or Put")
+        if name in headers
+    }
+
+    def identity_value(row: list[Any], name: str) -> Any:
+        index = identity_columns.get(name)
+        return row[index] if index is not None and index < len(row) else None
 
     # Find column indices for dedup columns
     col_indices: dict[str, int | None] = {}
@@ -1156,7 +1196,8 @@ def _existing_dedup_keys(table: Any, headers: list[str]) -> set[str]:
                     exit_price_str = f"{float(exit_price_val):g}"
                 except (TypeError, ValueError):
                     exit_price_str = str(exit_price_val)
-            values.add(f"{key}|{close_date_str}|{exit_price_str}")
+            event_id = str(identity_value(row, CLOSE_EVENT_ID_COLUMN) or "").strip()
+            bases = [key]
 
             # A re-imported close ticket that never matches an open row (e.g.
             # because the row it originally reconciled is now fully closed and
@@ -1170,8 +1211,15 @@ def _existing_dedup_keys(table: Any, headers: list[str]) -> set[str]:
                 if parts[open_date_part_index]:
                     blank_open_parts = list(parts)
                     blank_open_parts[open_date_part_index] = ""
-                    blank_open_key = "|".join(blank_open_parts)
-                    values.add(f"{blank_open_key}|{close_date_str}|{exit_price_str}")
+                    bases.append("|".join(blank_open_parts))
+            for base in bases:
+                composite = f"{base}|{close_date_str}|{exit_price_str}"
+                if event_id:
+                    composite = _with_close_event_identity(
+                        composite, event_id, identity_value(row, "Account"),
+                        identity_value(row, "Exp Date"), identity_value(row, "Call or Put"),
+                    )
+                values.add(composite)
         else:
             values.add(key)
 

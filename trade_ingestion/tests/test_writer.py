@@ -1703,6 +1703,78 @@ def test_distinct_closes_in_same_import_are_not_deduplicated(
     assert len(table.DataBodyRange.Value) == 2
 
 
+@pytest.mark.parametrize("separate_imports", [False, True])
+def test_identical_partial_closes_with_distinct_event_ids(
+    monkeypatch: Any, tmp_path: Path, separate_imports: bool,
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.touch()
+    headers = [
+        "Stock", "Stock Symbol", "Open Date", "Exp Date", "Call or Put", "B/S",
+        "Strike Price", "C", "Exit Price", "Close Date", "Status", "Account", "Close Event ID",
+    ]
+    table = FakeTable(headers, [
+        ["SPY", "SPY", date(2024, 1, 2), date(2024, 1, 19), "Call", "B",
+         450.0, 5.0, None, None, "Open", "Fidelity", None],
+    ])
+    app = FakeApp([])
+    app.books.append(FakeBook(str(workbook_path.resolve()), table, app))
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    trades = [_trade(open_date=None, quantity=1.0, lot_id=f"ticket-{i}") for i in (1, 2)]
+    for trade in trades:
+        trade.status = "Closed"
+
+    def ingest(batch: list[CanonicalTrade]) -> writer.WriteResult:
+        result = writer.write_trades_detailed(workbook_path, TABLE_NAME, batch)
+        table.DataBodyRange.Value = [
+            [_row_value(row, index) for index in range(1, len(headers) + 1)]
+            for row in table.DataBodyRange.Value
+        ]
+        return result
+
+    if separate_imports:
+        assert ingest(trades[:1]).rows_written == 1
+        assert ingest(trades[1:]).rows_written == 1
+    else:
+        assert ingest(trades).rows_written == 2
+    rows = table.DataBodyRange.Value
+    assert [row[7] for row in rows if row[10] == "Open"] == [3.0]
+    assert sorted(row[12] for row in rows if row[10] == "Closed") == ["ticket-1", "ticket-2"]
+    repeated = ingest(trades)
+    assert repeated.rows_written == 0
+    assert repeated.skipped_duplicates == 2
+    assert table.DataBodyRange.Value == rows
+
+
+@pytest.mark.parametrize("with_close_event_column", [False, True])
+@pytest.mark.parametrize(
+    ("stored_open_date", "stored_lot_id", "expected_written"),
+    [(None, "ticket-1", 1), (None, "ticket-2", 0), (date(2024, 1, 2), "opening-lot", 0)],
+)
+def test_legacy_close_uses_lot_id_only_for_close_only_row(
+    monkeypatch: Any, tmp_path: Path, with_close_event_column: bool,
+    stored_open_date: date | None, stored_lot_id: str, expected_written: int,
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.touch()
+    headers = ["Stock", "Open Date", "B/S", "C", "Exit Price", "Close Date", "Account", "Lot ID"]
+    rows = [["SPY", stored_open_date, "B", 1.0, 3.0, date(2024, 1, 5), "Fidelity", stored_lot_id]]
+    if with_close_event_column:
+        headers.append("Close Event ID")
+        rows[0].append(None)
+    table = FakeTable(headers, rows)
+    app = FakeApp([])
+    app.books.append(FakeBook(str(workbook_path.resolve()), table, app))
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+
+    trade = _trade(open_date=None, quantity=1.0, lot_id="ticket-2")
+    result = writer.write_trades_detailed(workbook_path, TABLE_NAME, [trade])
+    assert result.rows_written == expected_written
+    assert result.skipped_duplicates == 1 - expected_written
+    assert not result.unreconciled_closes
+    assert table.ListRows.Count == 1 + expected_written
+
+
 @pytest.mark.parametrize(
     ("old_quantity", "id_column"), [(1, "current"), (2, "current"), (3, "current"), (2, "legacy"), (2, None)],
 )
