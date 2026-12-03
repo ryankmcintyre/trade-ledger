@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from constants import STOCK_SYMBOL_COLUMN, STOCKS_SERVICE_ID, TABLE_NAME
+from main import run_pipeline
 import trade_ingestion.writer as writer
 from trade_ingestion.adapters.fidelity import parse_fidelity_csv_detailed
 from trade_ingestion.matcher import match_trades
@@ -541,10 +542,10 @@ def test_write_trades_groups_close_only_trade_by_ticker_without_open_date(
 
     monkeypatch.setattr(writer, "xw", FakeXw(app))
 
-    # A closing order with no matching Open Date (quantity too large to
-    # reconcile against either existing AAPL row) — should still be grouped
-    # with the other AAPL rows rather than appended at the end.
+    # Neither AAPL row was open when this close occurred. Group the unmatched
+    # close with the other AAPL rows rather than appending it at the end.
     close_only = _trade(stock="AAPL", open_date=None, quantity=5.0, lot_id="close-only")
+    close_only.close_date = date(2023, 12, 31)
 
     written = writer.write_trades(workbook_path, TABLE_NAME, [close_only])
 
@@ -1517,7 +1518,10 @@ def test_existing_close_dedup_respects_account_and_option_contract(
         ["SPY", "SPY", date(2024, 1, 2), expiry, call_put, "B", 450.0, 1.0,
          3.0, date(2024, 1, 5), account],
     ])
-    assert not writer._is_existing_close(table, headers, _trade(open_date=None))
+    trade = _trade(open_date=None)
+    assert writer._existing_close_status(
+        headers, trade, table.DataBodyRange.Value, expected_quantity=trade.quantity
+    ) == "new"
 
 
 def test_mixed_matched_and_orphan_close_reimport_uses_full_event_quantity(
@@ -1557,7 +1561,7 @@ def test_mixed_matched_and_orphan_close_reimport_uses_full_event_quantity(
 
 @pytest.mark.parametrize("with_lot_id", [False, True])
 @pytest.mark.parametrize("quantity", [3.0, 4.0, 6.0])
-def test_close_across_existing_lots_fifo_and_reimport(
+def test_close_too_large_for_oldest_lot_changes_no_rows(
     monkeypatch: Any, tmp_path: Path, with_lot_id: bool, quantity: float
 ) -> None:
     workbook_path = tmp_path / "ledger.xlsx"
@@ -1588,36 +1592,17 @@ def test_close_across_existing_lots_fifo_and_reimport(
     close.status = "Closed"
     result = writer.write_trades_detailed(workbook_path, TABLE_NAME, [close])
 
-    closed = [row.values for row in table.rows_by_number.values() if row.values.get(13) == "Closed"]
-    assert result.rows_written == (3 if quantity == 6 else 2)
-    assert sum(row[9] for row in closed) == quantity
-    assert sum(row[10] for row in closed) == pytest.approx(min(quantity, 4.0) + quantity * 0.5)
-    old = next(row for row in closed if row.get(3) == date(2024, 1, 2))
-    assert old[9] == 1.0
-    assert old[10] == pytest.approx(1.5)
-    assert old[8] == 2.0
-    other = next(row.values for row in table.rows_by_number.values() if row.values.get(4) == date(2024, 2, 16))
-    assert other[9] == 5.0 and other[13] == "Open"
-    if quantity == 3:
-        remaining = next(row.values for row in table.rows_by_number.values()
-                         if row.values.get(3) == date(2024, 1, 3) and row.values.get(13) == "Open")
-        assert remaining[9] == 1.0
-        assert remaining[10] == pytest.approx(1.0)
-    if quantity == 6:
-        orphan = next(row for row in closed if row.get(3) is None)
-        assert orphan[9] == 2.0
-        assert orphan[10] == pytest.approx(1.0)
-
-    table.DataBodyRange.Value = [
-        [_row_value(row, index) for index in range(1, len(headers) + 1)]
-        for row in table.DataBodyRange.Value
+    assert result.rows_written == result.skipped_duplicates == 0
+    [(unreconciled, reason)] = result.unreconciled_closes
+    assert unreconciled.quantity == quantity
+    assert "oldest eligible" in reason
+    assert [(row[8], row[9], row[12]) for row in table.DataBodyRange.Value] == [
+        (3.0, 3.0, "Open"), (1.0, 1.0, "Open"), (5.0, 5.0, "Open"),
     ]
-    repeated = writer.write_trades_detailed(workbook_path, TABLE_NAME, [close])
-    assert repeated.rows_written == 0
-    assert repeated.skipped_duplicates == 1
+    assert not app.books[0].saved
 
 
-def test_short_stock_cover_spans_oldest_lots(monkeypatch: Any, tmp_path: Path) -> None:
+def test_short_stock_cover_does_not_skip_small_oldest_short(monkeypatch: Any, tmp_path: Path) -> None:
     workbook_path = tmp_path / "ledger.xlsx"
     workbook_path.write_text("placeholder", encoding="utf-8")
     headers = ["Stock", "Stock Symbol", "Open Date", "B/S", "Premium", "C",
@@ -1634,42 +1619,44 @@ def test_short_stock_cover_spans_oldest_lots(monkeypatch: Any, tmp_path: Path) -
 Oct-29-2026,YOU BOUGHT SHORT COVER,AMZN,2,229.08,0.2
 """
     close = match_trades(parse_fidelity_csv_detailed(csv).events)
-    assert writer.write_trades(workbook_path, TABLE_NAME, close) == 2
-    closed = [row.values for row in table.rows_by_number.values() if row.values.get(10) == "Closed"]
-    assert sum(row[6] for row in closed) == pytest.approx(-0.02)
-    assert sum(row[7] for row in closed) == pytest.approx(0.4)
-    long_row = next(row.values for row in table.rows_by_number.values() if row.values.get(3) == date(2026, 10, 26))
-    assert long_row[6] == 0.5
+    result = writer.write_trades_detailed(workbook_path, TABLE_NAME, close)
+    assert result.rows_written == 0
+    assert result.unreconciled_closes[0][0].quantity == pytest.approx(-0.02)
+    assert [(row[5], row[9]) for row in table.DataBodyRange.Value] == [
+        (-0.02, "Open"), (-0.01, "Open"), (0.5, "Open"),
+    ]
 
 
-@pytest.mark.parametrize("price_only", [False, True])
-def test_close_across_three_lots_ignores_future_lots_and_reimports(
-    monkeypatch: Any, tmp_path: Path, price_only: bool
+@pytest.mark.parametrize("with_close_event_id", [False, True])
+def test_ambiguous_prior_close_does_not_change_open_lot(
+    monkeypatch: Any, tmp_path: Path, with_close_event_id: bool
 ) -> None:
     workbook_path = tmp_path / "ledger.xlsx"
     workbook_path.write_text("placeholder", encoding="utf-8")
     headers = ["Stock", "Stock Symbol", "Open Date", "B/S", "C", "Exit Price", "Close Date", "Status", "Account"]
     table = FakeTable(headers, [
-        ["SPY", "SPY", date(2024, 1, 2), "B", 1.0, None, None, "Open", "Fidelity"],
-        ["SPY", "SPY", date(2024, 1, 3), "B", 1.0, None, None, "Open", "Fidelity"],
-        ["SPY", "SPY", date(2024, 1, 4), "B", 1.0, None, None, "Open", "Fidelity"],
-        ["SPY", "SPY", date(2024, 1, 6), "B", 2.0, None, None, "Open", "Fidelity"],
+        ["SPY", "SPY", date(2024, 1, 2), "B", 1.0, 3.0, date(2024, 1, 5), "Closed", "Fidelity"],
+        ["SPY", "SPY", date(2024, 1, 3), "B", 1.0, 3.0, date(2024, 1, 5), "Closed", "Fidelity"],
+        ["SPY", "SPY", date(2024, 1, 4), "B", 3.0, None, None, "Open", "Fidelity"],
     ])
+    if with_close_event_id:
+        headers.append("Close Event ID")
+        for row, event_id in zip(table.DataBodyRange.Value, ["a|b", "b|a", None]):
+            row.append(event_id)
     app = FakeApp([])
     app.books.append(FakeBook(str(workbook_path.resolve()), table, app))
     monkeypatch.setattr(writer, "xw", FakeXw(app))
-    close = _trade(open_date=None, quantity=3.0)
+    close = _trade(open_date=None, quantity=3.0 if with_close_event_id else 2.0, lot_id="a|b")
     close.status = "Closed"
-    if price_only:
-        close.close_date = None
-
-    assert writer.write_trades(workbook_path, TABLE_NAME, [close]) == 3
-    assert [row[7] for row in table.DataBodyRange.Value] == ["Closed", "Closed", "Closed", "Open"]
-    assert writer.write_trades_detailed(workbook_path, TABLE_NAME, [close]).rows_written == 0
+    result = writer.write_trades_detailed(workbook_path, TABLE_NAME, [close])
+    assert result.rows_written == result.skipped_duplicates == 0
+    assert "unique, complete match" in result.unreconciled_closes[0][1]
+    assert [row[7] for row in table.DataBodyRange.Value] == ["Closed", "Closed", "Open"]
+    assert not app.books[0].saved
 
 
 @pytest.mark.parametrize("with_lot_id", [False, True])
-def test_distinct_multi_lot_closes_in_same_import_are_not_deduplicated(
+def test_distinct_closes_in_same_import_are_not_deduplicated(
     monkeypatch: Any, tmp_path: Path, with_lot_id: bool
 ) -> None:
     workbook_path = tmp_path / "ledger.xlsx"
@@ -1679,14 +1666,14 @@ def test_distinct_multi_lot_closes_in_same_import_are_not_deduplicated(
         "Close Date", "Status", "Account", "Close Event ID",
     ]
     rows = [
-        ["SPY", "SPY", date(2024, 1, day), "B", 1.0, None, None, "Open", "Fidelity"]
-        for day in (1, 2, 3, 4)
+        ["SPY", "SPY", date(2024, 1, day), "B", 2.0, None, None, "Open", "Fidelity"]
+        for day in (1, 2)
     ]
     for row in rows:
         row.append(None)
     if with_lot_id:
         headers.append("Lot ID")
-        for row, lot_id in zip(rows, ["open-1", "open-2", "open-3", "open-4"]):
+        for row, lot_id in zip(rows, ["open-1", "open-2"]):
             row.append(lot_id)
     table = FakeTable(headers, rows)
     app = FakeApp([])
@@ -1697,23 +1684,108 @@ def test_distinct_multi_lot_closes_in_same_import_are_not_deduplicated(
     first.status = second.status = "Closed"
 
     result = writer.write_trades_detailed(workbook_path, TABLE_NAME, [first, second])
-    assert result.rows_written == 4
+    assert result.rows_written == 2
     assert result.skipped_duplicates == 0
     assert all(row[7] == "Closed" for row in table.DataBodyRange.Value)
     close_event_index = headers.index("Close Event ID")
     assert sorted(row[close_event_index] for row in table.DataBodyRange.Value) == [
-        "first", "first", "second", "second",
+        "first", "second",
     ]
     if with_lot_id:
         lot_id_index = headers.index("Lot ID")
         assert [row[lot_id_index] for row in table.DataBodyRange.Value] == [
-            "open-1", "open-2", "open-3", "open-4",
+            "open-1", "open-2",
         ]
 
     repeated = writer.write_trades_detailed(workbook_path, TABLE_NAME, [first, second])
     assert repeated.rows_written == 0
     assert repeated.skipped_duplicates == 2
-    assert len(table.DataBodyRange.Value) == 4
+    assert len(table.DataBodyRange.Value) == 2
+
+
+@pytest.mark.parametrize(
+    ("old_quantity", "id_column"), [(1, "current"), (2, "current"), (3, "current"), (2, "legacy"), (2, None)],
+)
+def test_fidelity_pep_close_reimport_with_reversed_fills(
+    monkeypatch: Any, tmp_path: Path, old_quantity: int, id_column: str | None,
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.touch()
+    csv_path = tmp_path / "history.csv"
+    csv_header = "Date,Activity Description,Symbol,Quantity,Price,Commission,Fees\n"
+    fills = [
+        "Nov-25-2026,YOU SOLD CLOSING TRANSACTION,PEP270115C145,-1,4.5,0.65,0.01\n",
+        "Nov-25-2026,YOU SOLD CLOSING TRANSACTION,PEP270115C145,-1,4.9,0.65,0.03\n",
+    ]
+    csv_path.write_text(csv_header + "".join(fills), encoding="utf-8")
+    headers = [
+        "Stock", "Stock Symbol", "Open Date", "Exp Date", "Call or Put", "B/S",
+        "Strike Price", "Premium", "C", "Fees", "Exit Price", "Close Date", "Status",
+        "Account", "Lot ID",
+    ]
+    rows = [
+        ["PEP", "PEP", date(2026, 11, 19), date(2027, 1, 15), "Call", "B",
+         145.0, 2.43, 2, 1.3, None, None, "Open", "Fidelity", "open-new"],
+        ["PEP", "PEP", date(2026, 11, 17), date(2027, 1, 15), "Call", "B",
+         145.0, 4.3, old_quantity, 1.3, None, None, "Open", "Fidelity", "open-old"],
+    ]
+    if id_column:
+        headers.append("Close Event ID")
+        for row in rows:
+            row.append(None)
+    table = FakeTable(headers, rows)
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+
+    def ingest() -> Any:
+        return run_pipeline(broker="fidelity", csv_path=csv_path,
+                            workbook_path=workbook_path, table_name=TABLE_NAME, account="Fidelity")
+
+    def snapshot() -> list[list[Any]]:
+        return [[_row_value(row, index) for index in range(1, len(headers) + 1)]
+                for row in table.DataBodyRange.Value]
+
+    first = ingest()
+    if old_quantity == 1:
+        assert first.rows_ingested == 0
+        assert "oldest eligible" in first.unreconciled_closes[0][1]
+        assert [row[12] for row in snapshot()] == ["Open", "Open"]
+        assert not book.saved
+        return
+    assert first.rows_ingested == 1
+    assert not first.unreconciled_closes
+    stored = snapshot()
+    closed, = [row for row in stored if row[12] == "Closed"]
+    assert (closed[2], closed[8], closed[10]) == (date(2026, 11, 17), 2, 4.7)
+    assert next(row for row in stored if row[14] == "open-new")[8:13] == [2, 1.3, None, None, "Open"]
+    if old_quantity > 2:
+        assert next(row for row in stored if row[14] == "open-old")[8:13] == [
+            1, pytest.approx(1.3 / 3), None, None, "Open",
+        ]
+    else:
+        assert closed[14] == "open-old"
+    if id_column:
+        events = parse_fidelity_csv_detailed(csv_header + "".join(fills)).events
+        fill_ids = [event.lot_id for event in events]
+        joined = "|".join(sorted(fill_ids))
+        assert closed[-1] == joined
+        [with_repeated_fill] = match_trades([*events, events[0]])
+        assert with_repeated_fill.close_event_id == "|".join(sorted([*fill_ids, fill_ids[0]]))
+        if id_column == "legacy":
+            closed[-1] = "|".join(sorted(fill_ids, reverse=True))
+            assert closed[-1] != joined
+    table.DataBodyRange.Value = stored
+    csv_path.write_text(csv_header + "".join(reversed(fills)), encoding="utf-8")
+    book.saved = False
+
+    repeated = ingest()
+    assert repeated.rows_ingested == 0
+    assert repeated.rows_skipped == 1
+    assert not repeated.unreconciled_closes
+    assert snapshot() == stored
+    assert not book.saved
 
 
 def test_write_trades_skips_none_values(monkeypatch: Any, tmp_path: Path) -> None:
