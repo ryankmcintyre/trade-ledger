@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
 
-from constants import IGNORED_TICKERS
+from constants import IGNORED_TICKERS, SCHWAB_BROKER_NAME
 from trade_ingestion.adapters import parse_fidelity_csv_detailed, parse_schwab_csv_detailed
 from trade_ingestion.matcher import match_trades_with_summary
 from trade_ingestion.models import CanonicalTrade, ParseResult, RawEvent, ResolutionFailure
@@ -46,7 +46,11 @@ def run_pipeline(
         supported = ", ".join(sorted(ADAPTERS))
         raise ValueError(f"Unsupported broker {broker!r}. Supported brokers: {supported}")
 
-    resolved_account = account if account is not None else broker
+    resolved_account = account
+    if resolved_account is None:
+        resolved_account = (
+            SCHWAB_BROKER_NAME if broker.strip().lower() == "schwab" else broker
+        )
     csv_content = csv_path.read_text(encoding="utf-8-sig")
     parse_result = adapter(csv_content, symbol_prompt, resolved_account)
     filtered_events, ignored_rows = _filter_ignored_events(parse_result.events)

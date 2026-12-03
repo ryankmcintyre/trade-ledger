@@ -526,13 +526,6 @@ def _correlate_fees(fills: list[_TradeFill], records: list[_CashRecord]) -> list
             continue
         for fill, record in zip(matched_fills, candidates):
             fill.event.fees = record.fees
-            if not fill.reference and record.reference:
-                fill.reference = record.reference
-            if (
-                fill.event.execution_time is not None
-                and fill.event.execution_time.second == 0
-            ):
-                fill.event.execution_time = record.execution_time
             reconciled_record_ids.add(id(record))
 
     for record in records:

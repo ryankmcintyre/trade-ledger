@@ -200,6 +200,42 @@ def test_schwab_adapter_is_registered() -> None:
     assert "schwab" in main.ADAPTERS
 
 
+def test_run_pipeline_defaults_schwab_account_label(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    csv_path = tmp_path / "input.csv"
+    workbook_path = tmp_path / "ledger.xlsx"
+    csv_path.write_text("example", encoding="utf-8")
+    captured: dict[str, Any] = {}
+
+    def fake_adapter(
+        content: str, symbol_prompt: Any = None, account: str | None = None
+    ) -> FidelityParseResult:
+        captured["account"] = account
+        return FidelityParseResult(events=[])
+
+    monkeypatch.setitem(main.ADAPTERS, "schwab", fake_adapter)
+    monkeypatch.setattr(
+        main,
+        "match_trades_with_summary",
+        lambda _events: MatchResult(trades=[], skipped_duplicates=0, open_positions=0),
+    )
+    monkeypatch.setattr(
+        main,
+        "write_trades_detailed",
+        lambda *_args, **_kwargs: WriteResult(rows_written=0, failed_conversions=[]),
+    )
+
+    main.run_pipeline(
+        broker="SCHWAB",
+        csv_path=csv_path,
+        workbook_path=workbook_path,
+        table_name="Trades",
+    )
+
+    assert captured["account"] == "Schwab"
+
+
 def test_run_pipeline_uses_explicit_account_when_provided(monkeypatch: Any, tmp_path: Path) -> None:
     csv_path = tmp_path / "input.csv"
     workbook_path = tmp_path / "ledger.xlsx"

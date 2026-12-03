@@ -138,6 +138,23 @@ def test_schwab_uses_ath_price_and_second_level_time_for_identity() -> None:
     assert event.execution_order is not None
 
 
+def test_schwab_identity_is_not_changed_by_correlated_cash_timestamp() -> None:
+    trade = (
+        "02/01/2024 09:30:00,BUY,100,TO OPEN,AMD,,,,150.00,151.25,O-1\n"
+    )
+    without_cash = parse_schwab_csv_detailed(_statement(trade)).events[0]
+    with_cash = parse_schwab_csv_detailed(
+        _statement(
+            trade,
+            "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount,Balance\n"
+            "02/01/2024,09:30:59,TRD,R-1,BOT +100 AMD @150.00,0.25,0.75,-15001.00,0\n",
+        )
+    ).events[0]
+
+    assert with_cash.execution_time == without_cash.execution_time
+    assert with_cash.lot_id == without_cash.lot_id
+
+
 def test_schwab_fails_with_section_and_row_context_for_bad_trade() -> None:
     with pytest.raises(SchwabParseError, match=r"Account Trade History row 4"):
         parse_schwab_csv_detailed(

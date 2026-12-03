@@ -508,7 +508,14 @@ def _make_dedup_key(trade: CanonicalTrade, headers: list[str]) -> str:
     identical-looking closes against the same open lot can remain distinct.
     """
     if LOT_ID_COLUMN in headers and trade.lot_id:
-        return f"{_LOT_ID_KEY_PREFIX}{trade.lot_id}"
+        lot_key = f"{_LOT_ID_KEY_PREFIX}{trade.lot_id}"
+        if (
+            CLOSE_EVENT_ID_COLUMN in headers
+            and trade.close_event_id
+            and (trade.close_date is not None or trade.exit_price is not None)
+        ):
+            return f"{lot_key}:close:{canonical_close_event_id(trade.close_event_id)}"
+        return lot_key
     if trade.close_date is not None or trade.exit_price is not None:
         key = _make_close_composite_dedup_key(trade)
         if CLOSE_EVENT_ID_COLUMN in headers and trade.close_event_id:
@@ -1151,9 +1158,32 @@ def _existing_dedup_keys(table: Any, headers: list[str]) -> set[str]:
     # NOTE: resolved "Stock Symbol" column is therefore the reliable dedup source.
     symbol_index = headers.index(STOCK_SYMBOL_COLUMN) if STOCK_SYMBOL_COLUMN in headers else None
 
+    close_event_index = (
+        headers.index(CLOSE_EVENT_ID_COLUMN) if CLOSE_EVENT_ID_COLUMN in headers else None
+    )
     for row in rows:
         if lot_id_index is not None and lot_id_index < len(row) and row[lot_id_index] not in (None, ""):
-            values.add(f"{_LOT_ID_KEY_PREFIX}{row[lot_id_index]}")
+            key = f"{_LOT_ID_KEY_PREFIX}{row[lot_id_index]}"
+            event_id = (
+                row[close_event_index]
+                if close_event_index is not None and close_event_index < len(row)
+                else None
+            )
+            close_date_val = (
+                row[close_date_index]
+                if close_date_index is not None and close_date_index < len(row)
+                else None
+            )
+            exit_price_val = (
+                row[exit_price_index]
+                if exit_price_index is not None and exit_price_index < len(row)
+                else None
+            )
+            if event_id not in (None, "") and (
+                close_date_val not in (None, "") or exit_price_val not in (None, "")
+            ):
+                key = f"{key}:close:{canonical_close_event_id(str(event_id))}"
+            values.add(key)
             continue
 
         parts: list[str] = []

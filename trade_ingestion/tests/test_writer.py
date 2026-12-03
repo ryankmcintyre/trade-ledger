@@ -354,8 +354,9 @@ def test_write_schwab_trades_preserves_formulas_and_reimport_dedup(
     content = (
         "Account Trade History\n"
         "Exec Time,Side,Qty,Pos Effect,Symbol,Price,Net Price,Order #\n"
-        "03/01/2024 09:30:01,BUY,100,TO OPEN,AMD,150.00,999,O-1\n"
+        "03/01/2024 09:30:01,BUY,200,TO OPEN,AMD,150.00,999,O-1\n"
         "03/01/2024 10:30:01,SELL,100,TO CLOSE,AMD,155.00,999,O-2\n"
+        "03/01/2024 11:30:01,SELL,100,TO CLOSE,AMD,156.00,999,O-3\n"
         "Cash Balance\n"
         "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount\n"
     )
@@ -368,9 +369,10 @@ def test_write_schwab_trades_preserves_formulas_and_reimport_dedup(
     ]
     repeated = writer.write_trades_detailed(workbook_path, TABLE_NAME, trades)
 
-    assert result.rows_written == 1
+    assert result.rows_written == 2
     assert repeated.rows_written == 0
-    assert repeated.skipped_duplicates == 1
+    assert repeated.skipped_duplicates == 2
+    assert len({row[13] for row in table.added_rows}) == 2
     row = table.added_rows[0]
     assert row[11] == "Schwab IRA"
     assert isinstance(row[12], str) and row[12].startswith("schwab-")
