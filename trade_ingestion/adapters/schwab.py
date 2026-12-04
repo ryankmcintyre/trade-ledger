@@ -149,7 +149,7 @@ def _locate_section(rows: list[list[str]], section: str) -> tuple[int, int] | No
             end = len(rows)
             for candidate in range(header_index + 1, len(rows)):
                 candidate_text = " ".join(cell.strip() for cell in rows[candidate]).strip().casefold()
-                if _is_section_heading(candidate_text):
+                if _is_section_heading(rows, candidate, candidate_text):
                     end = candidate
                     break
             return header_index, end
@@ -185,11 +185,21 @@ def _validate_section_headers(
         )
 
 
-def _is_section_heading(candidate: str) -> bool:
+def _is_section_heading(
+    rows: list[list[str]], index: int, candidate: str
+) -> bool:
     normalized = re.sub(r"[\s,:_-]+$", "", candidate.strip().casefold())
     if normalized in STATEMENT_SECTIONS:
         return True
-    return normalized.endswith(" positions") or normalized.endswith(" transactions")
+    populated = [cell.strip() for cell in rows[index] if cell.strip()]
+    if len(populated) != 1:
+        return False
+    for following in rows[index + 1 :]:
+        if not any(cell.strip() for cell in following):
+            continue
+        following_populated = [cell.strip() for cell in following if cell.strip()]
+        return len(following_populated) >= 2
+    return False
 
 
 def _normalize_header(row: list[str]) -> set[str]:

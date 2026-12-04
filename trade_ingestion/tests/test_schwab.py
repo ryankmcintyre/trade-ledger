@@ -282,6 +282,24 @@ def test_schwab_stops_account_trade_history_at_equities_section() -> None:
     assert result.events[0].symbol == "AAPL"
 
 
+def test_schwab_stops_at_structurally_detected_statement_section() -> None:
+    content = (
+        "Account Trade History\n"
+        "Exec Time,Side,Qty,Pos Effect,Symbol,Exp,Strike,Type,Price,Net Price,Order #\n"
+        "01/02/2024 10:00:45,BUY,100,TO OPEN,AAPL,,,,100.00,999.00,O-1\n"
+        "Order History\n"
+        "TIME,ORDER ID,STATUS\n"
+        "10:00,O-1,FILLED\n"
+        "Cash Balance\n"
+        "Date,Time,Type,Description\n"
+    )
+
+    result = parse_schwab_csv_detailed(content)
+
+    assert len(result.events) == 1
+    assert result.events[0].symbol == "AAPL"
+
+
 def test_schwab_parses_weeklys_contract_from_cash_description() -> None:
     content = _statement(
         "01/02/2024 10:00:45,BUY,1,TO OPEN,SPX,01/05/2024,4750,CALL,2.00,9,O-1\n",
