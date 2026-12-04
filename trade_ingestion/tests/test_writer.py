@@ -778,8 +778,55 @@ def test_schwab_close_only_flags_unknown_fifo_date(
 
     assert result.rows_written == 0
     assert len(result.unreconciled_closes) == 1
-    assert "FIFO order cannot be determined" in result.unreconciled_closes[0][1]
+    assert "unique, parseable FIFO order" in result.unreconciled_closes[0][1]
     assert table.DataBodyRange.Value == [dated_row, unknown_row]
+
+
+def test_schwab_close_only_flags_only_candidate_with_unknown_date(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+    ]
+    unknown_row = [
+        "SPY",
+        "SPY",
+        None,
+        "B",
+        1.0,
+        None,
+        None,
+        "Open",
+        "Fidelity",
+        "lot-unknown",
+    ]
+    table = FakeTable(headers, [unknown_row.copy()])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(open_date=None, lot_id="schwab-close-1")
+    close.close_event_id = "schwab-close-1"
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close], require_lot_id=True
+    )
+
+    assert result.rows_written == 0
+    assert len(result.unreconciled_closes) == 1
+    assert "unique, parseable FIFO order" in result.unreconciled_closes[0][1]
+    assert table.DataBodyRange.Value == [unknown_row]
 
 
 def test_lot_only_keys_preserve_distinct_closes_and_open_identity() -> None:

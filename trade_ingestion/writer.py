@@ -853,10 +853,16 @@ def _find_existing_row_to_update(
         # TODO: Without a broker open-lot reference, reconcile close-only trades
         # FIFO; ties are resolved by table order.
         earliest_candidates = _earliest_open_candidates(option_candidates, headers)
-        if require_unique_legacy_lot and len(earliest_candidates) > 1:
+        has_unknown_open_date = len(earliest_candidates) == len(option_candidates) and any(
+            _candidate_open_date(candidate, headers) is None
+            for candidate in option_candidates
+        )
+        if require_unique_legacy_lot and (
+            has_unknown_open_date or len(earliest_candidates) > 1
+        ):
             raise AmbiguousLegacyLotMatchError(
-                "multiple historical open rows share the earliest open date for this "
-                "close-only fill; FIFO order cannot be determined"
+                "historical open rows do not provide a unique, parseable FIFO order "
+                "for this close-only fill"
             )
         return _fifo_earliest_candidate(option_candidates, headers)
 
@@ -1031,6 +1037,22 @@ def _earliest_open_candidates(
         return list(candidates)
     earliest = min(known_dates)
     return [candidate for candidate, value in dated if value == earliest]
+
+
+def _candidate_open_date(
+    candidate: tuple[int, list[Any]], headers: list[str]
+) -> date | None:
+    open_date_index = headers.index("Open Date") if "Open Date" in headers else None
+    if open_date_index is None or open_date_index >= len(candidate[1]):
+        return None
+    value = candidate[1][open_date_index]
+    if isinstance(value, (int, float)):
+        return _excel_serial_to_date(float(value))
+    if hasattr(value, "date") and callable(getattr(value, "date", None)):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return None
 
 
 def _remaining_open_quantity(row: list[Any], headers: list[str], close_quantity: float) -> float | None:
