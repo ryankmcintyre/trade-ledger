@@ -503,6 +503,7 @@ def test_schwab_reimport_dedups_existing_open_with_blank_lot_id(
         "Status",
         "Account",
         "Lot ID",
+        "Close Event ID",
     ]
     existing = [
         "SPY",
@@ -603,6 +604,7 @@ def test_fidelity_close_with_different_nonblank_lot_id_is_not_deduplicated(
         "Status",
         "Account",
         "Lot ID",
+        "Close Event ID",
     ]
     existing = [
         "SPY",
@@ -615,6 +617,7 @@ def test_fidelity_close_with_different_nonblank_lot_id_is_not_deduplicated(
         "Closed",
         "Fidelity",
         "older-opening-lot",
+        "",
     ]
     table = FakeTable(headers, [existing.copy()])
     app = FakeApp([])
@@ -625,6 +628,7 @@ def test_fidelity_close_with_different_nonblank_lot_id_is_not_deduplicated(
         open_date=date(2024, 1, 2),
         lot_id="new-opening-lot",
     )
+    close.close_event_id = "new-close-event"
 
     result = writer.write_trades_detailed(
         workbook_path, TABLE_NAME, [close], require_lot_id=False
@@ -634,6 +638,7 @@ def test_fidelity_close_with_different_nonblank_lot_id_is_not_deduplicated(
     assert result.skipped_duplicates == 0
     assert len(table.added_rows) == 1
     assert table.added_rows[0][10] == "new-opening-lot"
+    assert table.added_rows[0][11] == "new-close-event"
 
 
 
