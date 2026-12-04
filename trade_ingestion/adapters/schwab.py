@@ -44,6 +44,24 @@ OPTION_DATE_FORMATS = (
 TRADE_REQUIRED_COLUMNS = ("execution time", "side", "position effect", "quantity", "symbol", "price")
 CASH_REQUIRED_COLUMNS = ("date", "type", "description")
 KNOWN_SECTIONS = ("account trade history", "cash balance")
+STATEMENT_SECTIONS = frozenset(
+    {
+        "account balance",
+        "account info",
+        "account summary",
+        "account trade history",
+        "cash balance",
+        "equities",
+        "exchange traded products",
+        "futures",
+        "forex",
+        "mutual funds",
+        "options",
+        "profit loss",
+        "securities",
+        "stock buying power",
+    }
+)
 FLOAT_RE = r"[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
 
 
@@ -131,7 +149,7 @@ def _locate_section(rows: list[list[str]], section: str) -> tuple[int, int] | No
             end = len(rows)
             for candidate in range(header_index + 1, len(rows)):
                 candidate_text = " ".join(cell.strip() for cell in rows[candidate]).strip().casefold()
-                if candidate_text in KNOWN_SECTIONS:
+                if _is_section_heading(candidate_text):
                     end = candidate
                     break
             return header_index, end
@@ -165,6 +183,13 @@ def _validate_section_headers(
         raise SchwabParseError(
             f"Missing required Schwab field(s) in {section.title()}: {', '.join(missing)}"
         )
+
+
+def _is_section_heading(candidate: str) -> bool:
+    normalized = re.sub(r"[\s,:_-]+$", "", candidate.strip().casefold())
+    if normalized in STATEMENT_SECTIONS:
+        return True
+    return normalized.endswith(" positions") or normalized.endswith(" transactions")
 
 
 def _normalize_header(row: list[str]) -> set[str]:
@@ -470,8 +495,8 @@ def _parse_cash_rows(
         if _get(row, columns, ("type",)).strip().upper() != "TRD":
             continue
         try:
-            previous_balance = _next_available_balance(
-                cash_rows, columns, offset + 1
+            previous_balance = _previous_available_balance(
+                cash_rows, columns, offset
             )
             records.append(_parse_cash_row(row, columns, row_number, previous_balance))
         except (ValueError, TypeError) as exc:
@@ -502,11 +527,12 @@ def _parse_cash_row(
     misc_fee_text = _get(row, columns, ("misc fees", "misc fee", "fees"))
     commission = _parse_fee(commission_text)
     misc_fees = _parse_fee(misc_fee_text)
-    if not commission_text and not misc_fee_text:
-        raise SchwabParseError("commission and fee values are blank")
     signed_fees = commission + misc_fees
     expected_fee = abs(commission) + abs(misc_fees)
     amount_text = _get(row, columns, ("amount", "cash amount", "net cash"))
+    balance = _parse_optional_float(
+        _get(row, columns, ("balance", "cash balance", "running balance"))
+    )
     if amount_text:
         amount = _parse_float(amount_text)
         gross = (-quantity if side == "BUY" else quantity) * price
@@ -515,16 +541,25 @@ def _parse_cash_row(
             raise SchwabParseError(
                 "AMOUNT does not reconcile to signed gross trade value"
             )
-        balance = _parse_optional_float(
-            _get(row, columns, ("balance", "cash balance", "running balance"))
-        )
         if balance is not None and previous_balance is not None:
             balance_delta = balance - previous_balance
             expected_delta = amount + signed_fees
             if abs(balance_delta - expected_delta) > 0.005:
-                raise SchwabParseError(
-                    "reported fees do not reconcile to the running balance delta"
-                )
+                if commission_text or misc_fee_text:
+                    raise SchwabParseError(
+                        "reported fees do not reconcile to the running balance delta"
+                    )
+                inferred_fees = balance_delta - amount
+                if abs(inferred_fees) <= 0.005:
+                    signed_fees = 0.0
+                else:
+                    raise SchwabParseError(
+                        "blank fees do not reconcile to the running balance delta"
+                    )
+        elif not commission_text and not misc_fee_text:
+            raise SchwabParseError("commission and fee values are blank without a balance check")
+    elif not commission_text and not misc_fee_text:
+        raise SchwabParseError("commission, fee, and amount values are blank")
     key = (
         execution_time.replace(second=0, microsecond=0),
         side,
@@ -547,16 +582,19 @@ def _parse_cash_row(
     )
 
 
-def _next_available_balance(
-    rows: list[list[str]], columns: dict[str, int], start: int
+def _previous_available_balance(
+    rows: list[list[str]], columns: dict[str, int], end: int
 ) -> float | None:
-    for row in rows[start:]:
+    for row in reversed(rows[:end]):
+        if not any(cell.strip() for cell in row):
+            continue
         value = _get(row, columns, ("balance", "cash balance", "running balance"))
-        if value:
-            try:
-                return _parse_float(value)
-            except SchwabParseError:
-                return None
+        if not value:
+            return None
+        try:
+            return _parse_float(value)
+        except SchwabParseError:
+            return None
     return None
 
 
@@ -619,7 +657,7 @@ def _description_contract_key(description: str, symbol: str) -> str:
         r"\d{1,2}\s+[A-Z]{3}\s+\d{2,4}|[A-Z]{3}\s+\d{1,2}\s+\d{2,4})"
     )
     option_match = re.search(
-        rf"\b(?P<underlying>[A-Z.]+)\s+(?:100\s+)?"
+        rf"\b(?P<underlying>[A-Z.]+)\s+(?:(?:100|\(WEEKLYS\))\s+){{0,2}}"
         rf"(?P<exp>{expiration_pattern})\s+"
         rf"(?P<strike>{FLOAT_RE})\s+(?P<cp>CALL|PUT)\b",
         description.upper(),

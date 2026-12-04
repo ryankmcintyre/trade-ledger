@@ -120,9 +120,9 @@ def test_schwab_reports_unmatched_and_nonadditive_cash_fees() -> None:
 
     result = parse_schwab_csv_detailed(content)
 
-    assert result.events[0].fees is None
+    assert result.events[0].fees == pytest.approx(0.3)
     assert any("balance delta" in warning for warning in result.warnings)
-    assert any("no unambiguous" in warning for warning in result.warnings)
+    assert any("could not be reconciled" in warning for warning in result.warnings)
 
 
 def test_schwab_uses_ath_price_and_second_level_time_for_identity() -> None:
@@ -262,6 +262,83 @@ def test_schwab_preserves_authoritative_trade_history_seconds() -> None:
     )
 
     assert result.events[0].execution_time == datetime(2024, 5, 1, 10, 0, 5)
+
+
+def test_schwab_stops_account_trade_history_at_equities_section() -> None:
+    content = (
+        "Account Trade History\n"
+        "Exec Time,Side,Qty,Pos Effect,Symbol,Exp,Strike,Type,Price,Net Price,Order #\n"
+        "01/02/2024 10:00:45,BUY,100,TO OPEN,AAPL,,,,100.00,999.00,O-1\n"
+        "Equities\n"
+        "SYMBOL,DESCRIPTION,QUANTITY,PRICE\n"
+        "AAPL,APPLE INC,100,100\n"
+        "Cash Balance\n"
+        "Date,Time,Type,Description\n"
+    )
+
+    result = parse_schwab_csv_detailed(content)
+
+    assert len(result.events) == 1
+    assert result.events[0].symbol == "AAPL"
+
+
+def test_schwab_parses_weeklys_contract_from_cash_description() -> None:
+    content = _statement(
+        "01/02/2024 10:00:45,BUY,1,TO OPEN,SPX,01/05/2024,4750,CALL,2.00,9,O-1\n",
+        "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount,Balance\n"
+        "01/02/2024,10:00:46,TRD,R-1,BOT +1 SPX (Weeklys) 05 JAN 24 4750 CALL @2.00,-0.10,-0.20,-200.00,\n",
+    )
+
+    result = parse_schwab_csv_detailed(content)
+
+    assert result.warnings == []
+    assert result.events[0].fees == pytest.approx(0.3)
+
+
+def test_schwab_parses_weeklys_after_multiplier() -> None:
+    content = _statement(
+        "01/02/2024 10:00:45,BUY,1,TO OPEN,SPX,01/05/2024,4750,CALL,2.00,9,O-1\n",
+        "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount,Balance\n"
+        "01/02/2024,10:00:46,TRD,R-1,BOT +1 SPX 100 (Weeklys) 05 JAN 24 4750 CALL @2.00,-0.10,-0.20,-200.00,\n",
+    )
+
+    result = parse_schwab_csv_detailed(content)
+
+    assert result.warnings == []
+    assert result.events[0].fees == pytest.approx(0.3)
+
+
+def test_schwab_accepts_blank_fee_cells_from_oldest_first_balance_delta() -> None:
+    content = _statement(
+        "01/02/2024 10:00:45,BUY,100,TO OPEN,AAPL,,,,100.00,999.00,O-1\n",
+        "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount,Balance\n"
+        "01/02/2024,09:00:00,BAL,B-1,OPENING BALANCE,,,0,20000.00\n"
+        "01/02/2024,10:00:46,TRD,R-1,BOT +100 AAPL @100.00,,,,-10000.00\n",
+    )
+    # Blank fee and gross amount cells remain valid when the row's Balance is
+    # confirmed by the immediately preceding balance. Use the explicit fields
+    # below to model a zero-fee debit.
+    content = content.replace(",,,,-10000.00\n", ",,,-10000.00,10000.00\n")
+
+    result = parse_schwab_csv_detailed(content)
+
+    assert result.warnings == []
+    assert result.events[0].fees == 0.0
+
+
+def test_schwab_does_not_skip_previous_cash_row_without_balance() -> None:
+    content = _statement(
+        "01/02/2024 10:00:45,BUY,100,TO OPEN,AAPL,,,,100.00,999.00,O-1\n",
+        "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount,Balance\n"
+        "01/02/2024,09:00:00,BAL,B-1,OPENING BALANCE,0,0,0,20000.00\n"
+        "01/02/2024,09:30:00,ADJ,A-1,INTERVENING ACTIVITY,0,0,-100.00,\n"
+        "01/02/2024,10:00:46,TRD,R-1,BOT +100 AAPL @100.00,,,-10000.00,9900.00\n",
+    )
+
+    result = parse_schwab_csv_detailed(content)
+
+    assert result.events[0].fees is None
+    assert any("without a balance check" in warning for warning in result.warnings)
 
 
 def test_schwab_cash_fee_matches_exact_option_contract_once() -> None:
