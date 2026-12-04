@@ -156,6 +156,13 @@ symbols are normalized to OCC format. Use `--account` to provide the ledger labe
 Schwab account (for example, `--account "Schwab Roth IRA"`); without it, the label is
 `Schwab`.
 
+The target Excel table must contain a `Lot ID` column for Schwab imports. Add this column
+inside the Excel table (not beside or below it) before importing. Schwab IDs distinguish
+separate fills that would otherwise collide on the legacy composite key. Existing historical
+rows with a blank `Lot ID` are still eligible for close reconciliation, but the importer never
+backfills that field; ambiguous blank-ID matches are reported for manual review instead of
+being guessed.
+
 For v1, assignments, exercises, and expirations are not treated as fills. They are ignored and
 reported for manual reconciliation. Record the resulting equity and option lifecycle changes
 manually until redacted samples have established how thinkorswim reports all companion events.

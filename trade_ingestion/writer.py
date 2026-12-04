@@ -121,6 +121,10 @@ class ConversionFailure:
     error: str
 
 
+class AmbiguousLegacyLotMatchError(ValueError):
+    """Multiple historical rows could receive a close without a persisted Lot ID."""
+
+
 @dataclass(slots=True)
 class WriteResult:
     """Outcome of a write_trades run."""
@@ -158,6 +162,14 @@ def write_trades_detailed(
     try:
         table, sheet = _find_table_and_sheet(workbook, table_name)
         headers = _table_headers(table)
+        requires_lot_id = any(
+            trade.lot_id.startswith("schwab-") for trade in trades
+        )
+        if requires_lot_id and LOT_ID_COLUMN not in headers:
+            raise ValueError(
+                f"Schwab imports require a {LOT_ID_COLUMN!r} column inside the target "
+                f"Excel table {table_name!r}. Add the column and retry; no rows were written."
+            )
         existing_keys = _existing_dedup_keys(table, headers)
         data_range = getattr(table, "DataBodyRange", None)
         initial_rows = _normalize_table_rows(data_range.Value, len(headers)) if data_range is not None else []
@@ -232,7 +244,15 @@ def write_trades_detailed(
                     skipped_duplicates += 1
                     continue
                 processed_closes.add(identity)
-            match = _find_existing_row_to_update(table, headers, trade)
+            try:
+                match = _find_existing_row_to_update(
+                    table, headers, trade, require_unique_legacy_lot=requires_lot_id
+                )
+            except AmbiguousLegacyLotMatchError as exc:
+                if not requires_lot_id:
+                    raise
+                unreconciled_closes.append((trade, str(exc)))
+                continue
             if match is not None:
                 row_index, row = match
                 if close_only:
@@ -694,7 +714,11 @@ def _existing_close_status(
 
 
 def _find_existing_row_to_update(
-    table: Any, headers: list[str], trade: CanonicalTrade
+    table: Any,
+    headers: list[str],
+    trade: CanonicalTrade,
+    *,
+    require_unique_legacy_lot: bool = False,
 ) -> tuple[int, list[Any]] | None:
     """Return the (1-based table row index, row values) for a matching open row.
 
@@ -757,6 +781,11 @@ def _find_existing_row_to_update(
     if trade.open_date is None:
         # TODO: Without a broker open-lot reference, reconcile close-only trades
         # FIFO; ties are resolved by table order.
+        if require_unique_legacy_lot and len(option_candidates) > 1:
+            raise AmbiguousLegacyLotMatchError(
+                "multiple historical open rows match this close-only fill without a "
+                "unique persisted Lot ID"
+            )
         return _fifo_earliest_candidate(option_candidates, headers)
 
     # A trade with an open date identifies its lot more precisely; retain the
@@ -767,8 +796,9 @@ def _find_existing_row_to_update(
     if exact_candidates:
         if len(exact_candidates) > 1:
             context = trade.trade_id or trade.lot_id or trade.symbol or "trade"
-            raise ValueError(
-                f"Multiple existing rows matched close trade '{context}'; cannot reconcile automatically"
+            raise AmbiguousLegacyLotMatchError(
+                f"multiple historical open rows match without a unique persisted Lot ID for "
+                f"{context!r}"
             )
         return exact_candidates[0]
 
@@ -777,8 +807,9 @@ def _find_existing_row_to_update(
 
     if trade.exp_date is not None or trade.call_or_put:
         context = trade.trade_id or trade.lot_id or trade.symbol or "trade"
-        raise ValueError(
-            f"Multiple existing rows matched close trade '{context}'; cannot reconcile automatically"
+        raise AmbiguousLegacyLotMatchError(
+            f"multiple historical open rows match without a unique persisted Lot ID for "
+            f"{context!r}"
         )
 
     # TODO: Several partially-open rows qualify for this close and none matches

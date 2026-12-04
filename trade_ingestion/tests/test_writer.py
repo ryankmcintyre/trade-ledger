@@ -389,6 +389,198 @@ def test_write_schwab_trades_preserves_formulas_and_reimport_dedup(
         assert 13 not in row  # Profit/Loss formula
 
 
+def test_schwab_import_requires_lot_id_column(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = ["Stock", "Open Date", "B/S", "C", "Status", "Account"]
+    table = FakeTable(headers, [])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    trade = _trade(lot_id="schwab-fill-1")
+
+    with pytest.raises(ValueError, match="require a 'Lot ID' column"):
+        writer.write_trades_detailed(workbook_path, TABLE_NAME, [trade])
+
+    assert table.added_rows == []
+    assert book.saved is False
+
+
+def test_schwab_distinct_fills_do_not_collapse_on_legacy_key(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = ["Stock", "Open Date", "B/S", "C", "Lot ID"]
+    table = FakeTable(headers, [])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    first = _trade(lot_id="schwab-fill-1")
+    second = _trade(lot_id="schwab-fill-2")
+    first.close_date = second.close_date = None
+    first.exit_price = second.exit_price = None
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [first, second]
+    )
+
+    assert result.rows_written == 2
+    assert {row[5] for row in table.added_rows} == {
+        "schwab-fill-1",
+        "schwab-fill-2",
+    }
+
+
+def test_schwab_reimport_matches_blank_lot_id_without_backfill(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+    ]
+    table = FakeTable(
+        headers,
+        [
+            [
+                "SPY",
+                "SPY",
+                date(2024, 1, 2),
+                "B",
+                1.0,
+                None,
+                None,
+                "Open",
+                "Fidelity",
+                "",
+            ]
+        ],
+    )
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(lot_id="schwab-open-1")
+    close.close_event_id = "schwab-close-1"
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close]
+    )
+
+    assert result.rows_written == 1
+    assert result.unreconciled_closes == []
+    assert table.rows_by_number[2].values[10] == ""
+    assert table.rows_by_number[2].values[6] == 3.0
+
+
+def test_schwab_flags_ambiguous_blank_lot_rows_for_review(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+    ]
+    open_row = [
+        "SPY",
+        "SPY",
+        date(2024, 1, 2),
+        "B",
+        1.0,
+        None,
+        None,
+        "Open",
+        "Fidelity",
+        "",
+    ]
+    table = FakeTable(headers, [open_row.copy(), open_row.copy()])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(lot_id="schwab-open-1")
+    close.close_event_id = "schwab-close-1"
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close]
+    )
+
+    assert result.rows_written == 0
+    assert len(result.unreconciled_closes) == 1
+    assert "multiple historical open rows" in result.unreconciled_closes[0][1]
+    assert table.DataBodyRange.Value == [open_row, open_row]
+
+
+def test_schwab_flags_ambiguous_blank_lot_rows_for_close_only_fill(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+    ]
+    open_row = [
+        "SPY",
+        "SPY",
+        date(2024, 1, 2),
+        "B",
+        1.0,
+        None,
+        None,
+        "Open",
+        "Fidelity",
+        "",
+    ]
+    table = FakeTable(headers, [open_row.copy(), open_row.copy()])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(open_date=None, lot_id="schwab-close-1")
+    close.close_event_id = "schwab-close-1"
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close]
+    )
+
+    assert result.rows_written == 0
+    assert len(result.unreconciled_closes) == 1
+    assert "close-only fill" in result.unreconciled_closes[0][1]
+    assert table.DataBodyRange.Value == [open_row, open_row]
+
+
 def test_lot_only_keys_preserve_distinct_closes_and_open_identity() -> None:
     first = _trade(lot_id="lot-1", quantity=1.0)
     first.close_event_id = "close-1"
