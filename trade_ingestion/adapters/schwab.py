@@ -687,7 +687,11 @@ def _correlate_fees(fills: list[_TradeFill], records: list[_CashRecord]) -> list
         for fill, record in zip(matched_fills, candidates):
             fill.event.fees = record.fees
             available_records.pop(id(record), None)
-            if fill.source_execution_time.replace(second=0) == record.execution_time.replace(second=0):
+            if (
+                not fill.source_has_seconds
+                and fill.source_execution_time.replace(second=0, microsecond=0)
+                == record.execution_time.replace(second=0, microsecond=0)
+            ):
                 fill.event.execution_time = record.execution_time
 
     for record in available_records.values():

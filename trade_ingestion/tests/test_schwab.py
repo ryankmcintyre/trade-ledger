@@ -252,6 +252,18 @@ def test_schwab_uses_unambiguous_cash_seconds_for_same_minute_ordering() -> None
     assert all("10:00:" not in event.lot_id for event in result.events)
 
 
+def test_schwab_preserves_authoritative_trade_history_seconds() -> None:
+    result = parse_schwab_csv_detailed(
+        _statement(
+            "05/01/2024 10:00:05,BUY,100,TO OPEN,MSFT,,,,406.00,0,OPEN\n",
+            "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount,Balance\n"
+            "05/01/2024,10:00:55,TRD,R-1,BOT +100 MSFT @406.00,0,0,-40600.00,\n",
+        )
+    )
+
+    assert result.events[0].execution_time == datetime(2024, 5, 1, 10, 0, 5)
+
+
 def test_schwab_cash_fee_matches_exact_option_contract_once() -> None:
     result = parse_schwab_csv_detailed(
         _statement(
