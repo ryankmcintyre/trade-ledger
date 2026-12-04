@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from hashlib import sha256
 from typing import Generic, TypeVar
 
@@ -69,6 +69,8 @@ class RawEvent:
     quantity: float
     fees: float | None
     effect: str
+    execution_time: datetime | None = None
+    execution_order: int | None = None
 
     def __post_init__(self) -> None:
         self.call_or_put = normalize_option_type(self.call_or_put)
@@ -95,14 +97,16 @@ class ResolutionFailure(Generic[T]):
 
 
 @dataclass(slots=True)
-class FidelityParseResult:
-    """Outcome of a parse_fidelity_csv_detailed run."""
+class ParseResult:
+    """Broker-neutral outcome of parsing a trade export."""
 
     events: list[RawEvent]
-    # Rows whose option symbol could not be parsed, even after a single
-    # prompt-and-retry attempt with an operator-supplied replacement ticker.
-    # These rows are skipped rather than aborting the whole import.
     symbol_failures: list[ResolutionFailure] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+# Backward-compatible name for callers that predate the multi-broker result contract.
+FidelityParseResult = ParseResult
 
 
 def make_trade_id(trade: CanonicalTrade) -> str:

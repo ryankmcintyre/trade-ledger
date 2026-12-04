@@ -66,7 +66,7 @@ python main.py <broker> <csv_path> --workbook <workbook_path> --table <table_nam
 
 | Argument | Description |
 |---|---|
-| `broker` | Broker adapter name (see [Supported brokers](#supported-brokers)) |
+| `broker` | Broker adapter name: `fidelity` or `schwab` (see [Supported brokers](#supported-brokers)) |
 | `csv_path` | Path to the broker-exported CSV file |
 | `--workbook` | Path to the Excel workbook containing `tbl_trades` |
 | `--table` | Name of the Excel table inside the workbook that will receive imported trades (required — table names are unique within a workbook) |
@@ -132,12 +132,47 @@ To export from Fidelity: **Accounts & Trade → Activity & Orders → History** 
   - Underlying price: `Underlying Price` / `Underlying Last Price`
 - **Alias overlap note:** `Type` is an Action alias; `Type Detail` is a separate Security type alias.
 
+### Schwab thinkorswim (`schwab`)
+
+Parses a single statement CSV exported from **thinkorswim desktop → Monitor → Account
+Statement → Export to file**. Use the statement export containing both of these sections:
+
+- **Account Trade History** is the only source of stock, ETF, and listed-option fills. The
+  importer requires `Exec Time`, `Side`, `Qty`, `Pos Effect`, `Symbol`, and `Price`, and uses
+  the structured option `Exp`, `Strike`, and `Type` fields when present. `Price` is used;
+  `Net Price` is not.
+- **Cash Balance, Type=TRD** is used only for commissions, miscellaneous fees, and (when
+  available) execution/reference validation. Fee records are associated by execution minute,
+  buy/sell side, quantity, contract, and price. Identical fills retain their multiplicity.
+
+Only unambiguous fee matches are attached. The CLI prints a warning for unmatched, ambiguous,
+malformed, or non-additive fee records; a warning means the fill remains imported but its
+commission/fee values should be reconciled manually. Do not infer a fee from the cash amount
+when the two fee columns do not agree with the debit.
+
+The stock and ETF quantity convention matches Fidelity: 100 shares are represented as `C = 1`
+in the workbook, while prices remain per share. Option quantities are contract quantities and
+symbols are normalized to OCC format. Use `--account` to provide the ledger label for the
+Schwab account (for example, `--account "Schwab Roth IRA"`); without it, the label is
+`Schwab`.
+
+The target Excel table must contain a `Lot ID` column for Schwab imports. Add this column
+inside the Excel table (not beside or below it) before importing. Schwab IDs distinguish
+separate fills that would otherwise collide on the legacy composite key. Existing historical
+rows with a blank `Lot ID` are still eligible for close reconciliation, but the importer never
+backfills that field; ambiguous blank-ID matches are reported for manual review instead of
+being guessed.
+
+For v1, assignments, exercises, and expirations are not treated as fills. They are ignored and
+reported for manual reconciliation. Record the resulting equity and option lifecycle changes
+manually until redacted samples have established how thinkorswim reports all companion events.
+
 ---
 
 ## How it works
 
 1. The adapter parses the CSV into a list of raw trade events (one buy or sell per row).
-2. Same-day events for the same symbol/side/effect are pre-aggregated (weighted-average pricing, summed quantities).
+2. Fidelity same-day events for the same symbol/side/effect are pre-aggregated (weighted-average pricing, summed quantities). Schwab fills retain second-level execution order and separate identities.
 3. The matcher pairs open and close events FIFO within each `(account, symbol, side)` group into complete trade rows. Partial closes produce two rows: one matched, one remaining open. Sells without a matching open produce close-only rows.
 4. The writer locates the Excel table named by `--table`, reads existing rows to skip duplicates — keyed by Lot ID when the workbook has that column (the primary dedup discriminator), else a composite key: Stock + Open Date + B/S + Quantity + Strike Price, where the ticker is taken from the resolved `Stock Symbol` column — then appends new rows. Close-only trades are reconciled FIFO against matching open workbook rows, splitting across lots as needed; any excess is written as a close-only row. Opening and closing fees are apportioned by quantity.
 

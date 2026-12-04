@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
@@ -120,6 +121,10 @@ class ConversionFailure:
     error: str
 
 
+class AmbiguousLegacyLotMatchError(ValueError):
+    """Multiple historical rows could receive a close without a persisted Lot ID."""
+
+
 @dataclass(slots=True)
 class WriteResult:
     """Outcome of a write_trades run."""
@@ -135,6 +140,7 @@ class WriteResult:
     conversion_failures: list[ConversionFailure] = field(default_factory=list)
     skipped_duplicates: int = 0
     unreconciled_closes: list[tuple[CanonicalTrade, str]] = field(default_factory=list)
+    review_warnings: list[str] = field(default_factory=list)
 
 
 def write_trades(
@@ -142,9 +148,16 @@ def write_trades(
     table_name: str,
     trades: list[CanonicalTrade],
     ticker_prompt: Callable[[str, CanonicalTrade], str | None] | None = None,
+    require_lot_id: bool = False,
 ) -> int:
     """Append trades to the named Excel table and return the number of rows written."""
-    return write_trades_detailed(workbook_path, table_name, trades, ticker_prompt=ticker_prompt).rows_written
+    return write_trades_detailed(
+        workbook_path,
+        table_name,
+        trades,
+        ticker_prompt=ticker_prompt,
+        require_lot_id=require_lot_id,
+    ).rows_written
 
 
 def write_trades_detailed(
@@ -152,14 +165,48 @@ def write_trades_detailed(
     table_name: str,
     trades: list[CanonicalTrade],
     ticker_prompt: Callable[[str, CanonicalTrade], str | None] | None = None,
+    require_lot_id: bool = False,
 ) -> WriteResult:
     workbook, app, was_open = _open_workbook(workbook_path)
     try:
         table, sheet = _find_table_and_sheet(workbook, table_name)
         headers = _table_headers(table)
+        if require_lot_id and LOT_ID_COLUMN not in headers:
+            raise ValueError(
+                f"Schwab imports require a {LOT_ID_COLUMN!r} column inside the target "
+                f"Excel table {table_name!r}. Add the column and retry; no rows were written."
+            )
         existing_keys = _existing_dedup_keys(table, headers)
         data_range = getattr(table, "DataBodyRange", None)
         initial_rows = _normalize_table_rows(data_range.Value, len(headers)) if data_range is not None else []
+        existing_close_field_counts = _existing_lot_close_field_counts(
+            headers, initial_rows
+        )
+        seen_close_field_counts: Counter[str] = Counter()
+
+        def key_is_duplicate(key: str, trade: CanonicalTrade) -> bool:
+            if (
+                ":close:" in key
+                and CLOSE_EVENT_ID_COLUMN in headers
+                and trade.lot_id
+            ):
+                if key in existing_keys:
+                    return True
+                fallback_key = _lot_close_fields_key(
+                    trade.lot_id,
+                    trade.close_date,
+                    trade.exit_price,
+                    trade.quantity,
+                )
+                seen_close_field_counts[fallback_key] += 1
+                return (
+                    seen_close_field_counts[fallback_key]
+                    <= existing_close_field_counts[fallback_key]
+                )
+            if ":close-fields:" not in key or not trade.close_event_id:
+                return key in existing_keys
+            seen_close_field_counts[key] += 1
+            return seen_close_field_counts[key] <= existing_close_field_counts[key]
 
         # Build column position map for writable fields
         header_positions: dict[str, int] = {}
@@ -171,6 +218,7 @@ def write_trades_detailed(
         updated_rows = 0
         skipped_duplicates = 0
         unreconciled_closes: list[tuple[CanonicalTrade, str]] = []
+        review_warnings: list[str] = []
         processed_closes: set[tuple[Any, ...]] = set()
         close_event_quantities: dict[tuple[str, str, str, str | None], float] = {}
         for close_trade in trades:
@@ -181,14 +229,38 @@ def write_trades_detailed(
                     + close_trade.quantity
                 )
         for trade in trades:
+            if (
+                require_lot_id
+                and trade.open_date is not None
+                and trade.close_date is None
+                and trade.exit_price is None
+            ):
+                legacy_status = _existing_legacy_open_status(headers, trade, initial_rows)
+                if legacy_status == "duplicate":
+                    skipped_duplicates += 1
+                    continue
+                if legacy_status == "ambiguous":
+                    review_warnings.append(
+                        f"Schwab open {trade.symbol} on {trade.open_date} "
+                        f"(Lot ID {trade.lot_id}) matches multiple historical rows with "
+                        "blank Lot ID; no row was added. Review manually."
+                    )
+                    continue
             close_only = trade.open_date is None and (trade.close_date is not None or trade.exit_price is not None)
             event_key = _close_event_key(trade)
             if event_key is not None:
                 trade = replace(trade, close_event_id=event_key[0])
-            if close_only or (event_key is not None and CLOSE_EVENT_ID_COLUMN in headers):
+            if close_only or (
+                event_key is not None
+                and (CLOSE_EVENT_ID_COLUMN in headers or require_lot_id)
+            ):
                 expected_quantity = close_event_quantities[event_key] if event_key is not None else trade.quantity
                 duplicate_status = _existing_close_status(
-                    headers, trade, initial_rows, expected_quantity=expected_quantity,
+                    headers,
+                    trade,
+                    initial_rows,
+                    expected_quantity=expected_quantity,
+                    allow_blank_lot_fallback=require_lot_id,
                 )
                 if duplicate_status == "duplicate":
                     skipped_duplicates += 1
@@ -203,7 +275,15 @@ def write_trades_detailed(
                     skipped_duplicates += 1
                     continue
                 processed_closes.add(identity)
-            match = _find_existing_row_to_update(table, headers, trade)
+            try:
+                match = _find_existing_row_to_update(
+                    table, headers, trade, require_unique_legacy_lot=require_lot_id
+                )
+            except AmbiguousLegacyLotMatchError as exc:
+                if not require_lot_id:
+                    raise
+                unreconciled_closes.append((trade, str(exc)))
+                continue
             if match is not None:
                 row_index, row = match
                 if close_only:
@@ -216,7 +296,7 @@ def write_trades_detailed(
                     key = _make_dedup_key(
                         _merge_open_fields_from_row(trade, row, headers), headers
                     )
-                    if key in existing_keys:
+                    if key_is_duplicate(key, trade):
                         skipped_duplicates += 1
                         continue
                 if remaining_quantity is not None and abs(remaining_quantity) > MATCH_EPSILON:
@@ -236,7 +316,7 @@ def write_trades_detailed(
                         split_trade = replace(split_trade, fees=(split_trade.fees or 0.0) + close_fee_share)
 
                     key = _make_dedup_key(split_trade, headers)
-                    if key in existing_keys:
+                    if key_is_duplicate(key, split_trade):
                         # Already reconciled in a previous run/import — re-importing the
                         # same closing ticket must not shrink the (already-shrunk) open
                         # row a second time.
@@ -278,7 +358,7 @@ def write_trades_detailed(
                 continue
 
             key = _make_dedup_key(trade, headers)
-            if key in existing_keys:
+            if key_is_duplicate(key, trade):
                 skipped_duplicates += 1
                 continue
             pending.append(trade)
@@ -352,6 +432,7 @@ def write_trades_detailed(
             failed_conversions=failed_conversions,
             conversion_failures=conversion_failures,
             unreconciled_closes=unreconciled_closes,
+            review_warnings=review_warnings,
         )
     finally:
         if not was_open:
@@ -508,7 +589,19 @@ def _make_dedup_key(trade: CanonicalTrade, headers: list[str]) -> str:
     identical-looking closes against the same open lot can remain distinct.
     """
     if LOT_ID_COLUMN in headers and trade.lot_id:
-        return f"{_LOT_ID_KEY_PREFIX}{trade.lot_id}"
+        lot_key = f"{_LOT_ID_KEY_PREFIX}{trade.lot_id}"
+        if trade.close_date is not None or trade.exit_price is not None:
+            if CLOSE_EVENT_ID_COLUMN in headers and trade.close_event_id:
+                return f"{lot_key}:close:{canonical_close_event_id(trade.close_event_id)}"
+            if not trade.close_event_id:
+                return lot_key
+            return _lot_close_fields_key(
+                trade.lot_id,
+                trade.close_date,
+                trade.exit_price,
+                trade.quantity,
+            )
+        return lot_key
     if trade.close_date is not None or trade.exit_price is not None:
         key = _make_close_composite_dedup_key(trade)
         if CLOSE_EVENT_ID_COLUMN in headers and trade.close_event_id:
@@ -583,6 +676,7 @@ def _existing_close_status(
     rows: list[list[Any]],
     *,
     expected_quantity: float,
+    allow_blank_lot_fallback: bool = False,
 ) -> Literal["new", "duplicate", "ambiguous"]:
     if "Close Date" not in headers or "Exit Price" not in headers:
         return "new"
@@ -638,22 +732,88 @@ def _existing_close_status(
     if trade.close_event_id and LOT_ID_COLUMN in headers and "Open Date" in headers:
         lot_index = headers.index(LOT_ID_COLUMN)
         open_index = headers.index("Open Date")
-        # A Lot ID on a row with an opening date may identify the opening fill.
-        legacy_rows = [
-            row for row in legacy_rows
-            if open_index >= len(row) or row[open_index] not in (None, "")
-            or lot_index >= len(row) or not str(row[lot_index] or "").strip()
-            or canonical_close_event_id(str(row[lot_index])) == trade.close_event_id
-        ]
-    if trade.open_date is not None or not legacy_rows:
+        filtered_legacy_rows: list[list[Any]] = []
+        for row in legacy_rows:
+            open_value = row[open_index] if open_index < len(row) else None
+            lot_value = str(row[lot_index] or "").strip() if lot_index < len(row) else ""
+            if open_value in (None, ""):
+                # Legacy close-only rows may persist the source close ID in Lot ID.
+                if not lot_value or canonical_close_event_id(lot_value) == trade.close_event_id:
+                    filtered_legacy_rows.append(row)
+                continue
+            if not allow_blank_lot_fallback:
+                # Preserve Fidelity's legacy composite close dedup behavior.
+                filtered_legacy_rows.append(row)
+                continue
+            if not lot_value:
+                # Historical rows without Lot ID retain the composite close fallback.
+                filtered_legacy_rows.append(row)
+                continue
+            # A dated row's Lot ID identifies its opening fill, not the close event.
+            if trade.open_date is not None and lot_value == trade.lot_id:
+                filtered_legacy_rows.append(row)
+        legacy_rows = filtered_legacy_rows
+    if trade.open_date is not None and not allow_blank_lot_fallback:
+        # Fidelity historically deduplicates completed closes only through its
+        # legacy close identity paths. A row's opening Lot ID can belong to a
+        # different fill even when close date/price happen to match.
         return "new"
-    if len(legacy_rows) == 1 and _is_exact_quantity_match(legacy_rows[0], headers, expected_quantity):
+    if not legacy_rows:
+        return "new"
+    if (
+        len(legacy_rows) == 1
+        and _is_exact_quantity_match(legacy_rows[0], headers, expected_quantity)
+    ):
+        return "duplicate"
+    return "ambiguous"
+
+
+def _existing_legacy_open_status(
+    headers: list[str],
+    trade: CanonicalTrade,
+    rows: list[list[Any]],
+) -> Literal["new", "duplicate", "ambiguous"]:
+    """Classify matching open rows whose historical Lot ID is blank."""
+    if LOT_ID_COLUMN not in headers:
+        return "new"
+    lot_index = headers.index(LOT_ID_COLUMN)
+    col_indices = {
+        name: headers.index(name) if name in headers else None for name in DEDUP_COLUMNS
+    }
+    symbol_index = headers.index(STOCK_SYMBOL_COLUMN) if STOCK_SYMBOL_COLUMN in headers else None
+    account_index = headers.index("Account") if "Account" in headers else None
+    candidates = _filter_candidates_by_option_fields(
+        [
+            (index, row)
+            for index, row in enumerate(rows)
+            if lot_index < len(row)
+            and row[lot_index] in (None, "")
+            and not _row_has_close_values(row, headers)
+            and _row_matches_trade(
+                row,
+                headers,
+                trade,
+                col_indices,
+                symbol_index,
+                account_index,
+            )
+        ],
+        headers,
+        trade,
+    )
+    if not candidates:
+        return "new"
+    if len(candidates) == 1:
         return "duplicate"
     return "ambiguous"
 
 
 def _find_existing_row_to_update(
-    table: Any, headers: list[str], trade: CanonicalTrade
+    table: Any,
+    headers: list[str],
+    trade: CanonicalTrade,
+    *,
+    require_unique_legacy_lot: bool = False,
 ) -> tuple[int, list[Any]] | None:
     """Return the (1-based table row index, row values) for a matching open row.
 
@@ -701,9 +861,33 @@ def _find_existing_row_to_update(
     if not option_candidates:
         return None
 
+    lot_id_index = headers.index(LOT_ID_COLUMN) if LOT_ID_COLUMN in headers else None
+    if lot_id_index is not None and trade.open_date is not None and trade.lot_id:
+        identity_candidates = [
+            (idx, row)
+            for idx, row in option_candidates
+            if lot_id_index < len(row) and str(row[lot_id_index] or "") == trade.lot_id
+        ]
+        if len(identity_candidates) == 1:
+            return identity_candidates[0]
+        if identity_candidates:
+            option_candidates = identity_candidates
+
     if trade.open_date is None:
         # TODO: Without a broker open-lot reference, reconcile close-only trades
         # FIFO; ties are resolved by table order.
+        earliest_candidates = _earliest_open_candidates(option_candidates, headers)
+        has_unknown_open_date = len(earliest_candidates) == len(option_candidates) and any(
+            _candidate_open_date(candidate, headers) is None
+            for candidate in option_candidates
+        )
+        if require_unique_legacy_lot and (
+            has_unknown_open_date or len(earliest_candidates) > 1
+        ):
+            raise AmbiguousLegacyLotMatchError(
+                "historical open rows do not provide a unique, parseable FIFO order "
+                "for this close-only fill"
+            )
         return _fifo_earliest_candidate(option_candidates, headers)
 
     # A trade with an open date identifies its lot more precisely; retain the
@@ -714,8 +898,9 @@ def _find_existing_row_to_update(
     if exact_candidates:
         if len(exact_candidates) > 1:
             context = trade.trade_id or trade.lot_id or trade.symbol or "trade"
-            raise ValueError(
-                f"Multiple existing rows matched close trade '{context}'; cannot reconcile automatically"
+            raise AmbiguousLegacyLotMatchError(
+                f"multiple historical open rows match without a unique persisted Lot ID for "
+                f"{context!r}"
             )
         return exact_candidates[0]
 
@@ -724,8 +909,9 @@ def _find_existing_row_to_update(
 
     if trade.exp_date is not None or trade.call_or_put:
         context = trade.trade_id or trade.lot_id or trade.symbol or "trade"
-        raise ValueError(
-            f"Multiple existing rows matched close trade '{context}'; cannot reconcile automatically"
+        raise AmbiguousLegacyLotMatchError(
+            f"multiple historical open rows match without a unique persisted Lot ID for "
+            f"{context!r}"
         )
 
     # TODO: Several partially-open rows qualify for this close and none matches
@@ -848,6 +1034,51 @@ def _fifo_earliest_candidate(
     return min(candidates, key=_sort_key)
 
 
+def _earliest_open_candidates(
+    candidates: list[tuple[int, list[Any]]], headers: list[str]
+) -> list[tuple[int, list[Any]]]:
+    """Return all candidates tied at the earliest persisted open date."""
+    open_date_index = headers.index("Open Date") if "Open Date" in headers else None
+    if open_date_index is None:
+        return list(candidates)
+
+    def parsed_open_date(candidate: tuple[int, list[Any]]) -> date | None:
+        row = candidate[1]
+        if open_date_index >= len(row):
+            return None
+        value = row[open_date_index]
+        if isinstance(value, (int, float)):
+            return _excel_serial_to_date(float(value))
+        if isinstance(value, date):
+            return value
+        if hasattr(value, "date") and callable(getattr(value, "date", None)):
+            return value.date()
+        return None
+
+    dated = [(candidate, parsed_open_date(candidate)) for candidate in candidates]
+    known_dates = [value for _, value in dated if value is not None]
+    if len(known_dates) != len(dated):
+        return list(candidates)
+    earliest = min(known_dates)
+    return [candidate for candidate, value in dated if value == earliest]
+
+
+def _candidate_open_date(
+    candidate: tuple[int, list[Any]], headers: list[str]
+) -> date | None:
+    open_date_index = headers.index("Open Date") if "Open Date" in headers else None
+    if open_date_index is None or open_date_index >= len(candidate[1]):
+        return None
+    value = candidate[1][open_date_index]
+    if isinstance(value, (int, float)):
+        return _excel_serial_to_date(float(value))
+    if hasattr(value, "date") and callable(getattr(value, "date", None)):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return None
+
+
 def _remaining_open_quantity(row: list[Any], headers: list[str], close_quantity: float) -> float | None:
     """Return the open quantity left on `row` after applying `close_quantity`.
 
@@ -958,6 +1189,8 @@ def _row_matches_trade(
                 row_open_date = _excel_serial_to_date(float(row_open_date_value))
             elif hasattr(row_open_date_value, "date") and callable(getattr(row_open_date_value, "date", None)):
                 row_open_date = row_open_date_value.date()
+            elif isinstance(row_open_date_value, date):
+                row_open_date = row_open_date_value
             else:
                 row_open_date = None
             if row_open_date is None:
@@ -1151,9 +1384,52 @@ def _existing_dedup_keys(table: Any, headers: list[str]) -> set[str]:
     # NOTE: resolved "Stock Symbol" column is therefore the reliable dedup source.
     symbol_index = headers.index(STOCK_SYMBOL_COLUMN) if STOCK_SYMBOL_COLUMN in headers else None
 
+    close_event_index = (
+        headers.index(CLOSE_EVENT_ID_COLUMN) if CLOSE_EVENT_ID_COLUMN in headers else None
+    )
+    quantity_index = headers.index("C") if "C" in headers else None
     for row in rows:
         if lot_id_index is not None and lot_id_index < len(row) and row[lot_id_index] not in (None, ""):
-            values.add(f"{_LOT_ID_KEY_PREFIX}{row[lot_id_index]}")
+            lot_key = f"{_LOT_ID_KEY_PREFIX}{row[lot_id_index]}"
+            event_id = (
+                row[close_event_index]
+                if close_event_index is not None and close_event_index < len(row)
+                else None
+            )
+            close_date_val = (
+                row[close_date_index]
+                if close_date_index is not None and close_date_index < len(row)
+                else None
+            )
+            exit_price_val = (
+                row[exit_price_index]
+                if exit_price_index is not None and exit_price_index < len(row)
+                else None
+            )
+            if event_id not in (None, "") and (
+                close_date_val not in (None, "") or exit_price_val not in (None, "")
+            ):
+                values.add(
+                    f"{lot_key}:close:{canonical_close_event_id(str(event_id))}"
+                )
+            elif close_date_val not in (None, "") or exit_price_val not in (None, ""):
+                close_date = _row_date_isoformat(close_date_val)
+                exit_price = ""
+                if exit_price_val not in (None, ""):
+                    try:
+                        exit_price = f"{float(exit_price_val):g}"
+                    except (TypeError, ValueError):
+                        exit_price = str(exit_price_val)
+                quantity = ""
+                if quantity_index is not None and quantity_index < len(row):
+                    try:
+                        quantity = f"{float(row[quantity_index]):g}"
+                    except (TypeError, ValueError):
+                        quantity = str(row[quantity_index] or "")
+                values.add(
+                    f"{lot_key}:close-fields:{close_date}:{exit_price}:{quantity}"
+                )
+            values.add(lot_key)
             continue
 
         parts: list[str] = []
@@ -1224,6 +1500,79 @@ def _existing_dedup_keys(table: Any, headers: list[str]) -> set[str]:
             values.add(key)
 
     return values
+
+
+def _existing_lot_close_field_counts(
+    headers: list[str], rows: list[list[Any]]
+) -> Counter[str]:
+    """Count identical lot closes whose persisted Close Event ID is unavailable."""
+    if LOT_ID_COLUMN not in headers:
+        return Counter()
+    lot_index = headers.index(LOT_ID_COLUMN)
+    quantity_index = headers.index("C") if "C" in headers else None
+    close_date_index = headers.index("Close Date") if "Close Date" in headers else None
+    exit_price_index = headers.index("Exit Price") if "Exit Price" in headers else None
+    close_event_index = (
+        headers.index(CLOSE_EVENT_ID_COLUMN)
+        if CLOSE_EVENT_ID_COLUMN in headers
+        else None
+    )
+    counts: Counter[str] = Counter()
+    for row in rows:
+        if lot_index >= len(row) or row[lot_index] in (None, ""):
+            continue
+        if (
+            close_event_index is not None
+            and close_event_index < len(row)
+            and row[close_event_index] not in (None, "")
+        ):
+            continue
+        close_date = (
+            row[close_date_index]
+            if close_date_index is not None and close_date_index < len(row)
+            else None
+        )
+        exit_price = (
+            row[exit_price_index]
+            if exit_price_index is not None and exit_price_index < len(row)
+            else None
+        )
+        if close_date in (None, "") and exit_price in (None, ""):
+            continue
+        close_date_text = _row_date_isoformat(close_date)
+        exit_price_text = ""
+        if exit_price not in (None, ""):
+            try:
+                exit_price_text = f"{float(exit_price):g}"
+            except (TypeError, ValueError):
+                exit_price_text = str(exit_price)
+        quantity_text = ""
+        if quantity_index is not None and quantity_index < len(row):
+            try:
+                quantity_text = f"{float(row[quantity_index]):g}"
+            except (TypeError, ValueError):
+                quantity_text = str(row[quantity_index] or "")
+        key = (
+            f"{_LOT_ID_KEY_PREFIX}{row[lot_index]}:close-fields:"
+            f"{close_date_text}:{exit_price_text}:{quantity_text}"
+        )
+        counts[key] += 1
+    return counts
+
+
+def _lot_close_fields_key(
+    lot_id: str,
+    close_date: date | None,
+    exit_price: float | None,
+    quantity: float,
+) -> str:
+    close_date_text = close_date.isoformat() if close_date else ""
+    exit_price_text = f"{exit_price:g}" if exit_price is not None else ""
+    quantity_text = f"{quantity:g}"
+    return (
+        f"{_LOT_ID_KEY_PREFIX}{lot_id}:close-fields:"
+        f"{close_date_text}:{exit_price_text}:{quantity_text}"
+    )
 
 
 def _row_date_isoformat(value: Any) -> str:

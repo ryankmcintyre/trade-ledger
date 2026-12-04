@@ -10,6 +10,7 @@ from constants import STOCK_SYMBOL_COLUMN, STOCKS_SERVICE_ID, TABLE_NAME
 from main import run_pipeline
 import trade_ingestion.writer as writer
 from trade_ingestion.adapters.fidelity import parse_fidelity_csv_detailed
+from trade_ingestion.adapters.schwab import parse_schwab_csv_detailed
 from trade_ingestion.matcher import match_trades
 from trade_ingestion.models import CanonicalTrade
 
@@ -321,6 +322,742 @@ def test_write_trades_uses_column_mapping(monkeypatch: Any, tmp_path: Path) -> N
     assert 8 not in row  # DTE
     assert 9 not in row  # Current Stock Price
     assert 10 not in row  # Break Even Price
+
+
+@pytest.mark.parametrize("has_close_event_id", [True, False])
+def test_write_schwab_trades_preserves_formulas_and_reimport_dedup(
+    monkeypatch: Any, tmp_path: Path, has_close_event_id: bool
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "Premium",
+        "C",
+        "Fees",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+    ]
+    if has_close_event_id:
+        headers.append("Close Event ID")
+    headers.append("Profit/Loss")
+    table = FakeTable(headers, [])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+
+    content = (
+        "Account Trade History\n"
+        "Exec Time,Side,Qty,Pos Effect,Symbol,Price,Net Price,Order #\n"
+        "03/01/2024 09:30:01,BUY,200,TO OPEN,AMD,150.00,999,O-1\n"
+        "03/01/2024 10:30:01,SELL,100,TO CLOSE,AMD,155.00,999,O-2\n"
+        "03/01/2024 11:30:01,SELL,100,TO CLOSE,AMD,155.00,999,O-3\n"
+        "Cash Balance\n"
+        "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount\n"
+    )
+    trades = match_trades(parse_schwab_csv_detailed(content, account="Schwab IRA").events)
+
+    result = writer.write_trades_detailed(workbook_path, TABLE_NAME, trades)
+    table.DataBodyRange.Value = [
+        [_row_value(row, index) for index in range(1, len(headers) + 1)]
+        for row in table.DataBodyRange.Value
+    ]
+    repeated = writer.write_trades_detailed(workbook_path, TABLE_NAME, trades)
+
+    assert result.rows_written == 2
+    assert repeated.rows_written == 0
+    assert repeated.skipped_duplicates == 2
+    if has_close_event_id:
+        assert len({row[13] for row in table.added_rows}) == 2
+    else:
+        assert len(table.added_rows) == 2
+    row = table.added_rows[0]
+    assert row[11] == "Schwab IRA"
+    assert isinstance(row[12], str) and row[12].startswith("schwab-")
+    assert row[2] == "AMD"  # populated by the workbook's Stock Symbol formula
+    if has_close_event_id:
+        assert isinstance(row[13], str) and row[13].startswith("schwab-")
+        assert 14 not in row  # Profit/Loss formula
+    else:
+        assert 13 not in row  # Profit/Loss formula
+
+
+def test_schwab_import_requires_lot_id_column(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = ["Stock", "Open Date", "B/S", "C", "Status", "Account"]
+    table = FakeTable(headers, [])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    trade = _trade(lot_id="schwab-fill-1")
+
+    with pytest.raises(ValueError, match="require a 'Lot ID' column"):
+        writer.write_trades_detailed(
+            workbook_path, TABLE_NAME, [trade], require_lot_id=True
+        )
+
+    assert table.added_rows == []
+    assert book.saved is False
+
+
+def test_schwab_distinct_fills_do_not_collapse_on_legacy_key(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = ["Stock", "Open Date", "B/S", "C", "Lot ID"]
+    table = FakeTable(headers, [])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    first = _trade(lot_id="schwab-fill-1")
+    second = _trade(lot_id="schwab-fill-2")
+    first.close_date = second.close_date = None
+    first.exit_price = second.exit_price = None
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [first, second], require_lot_id=True
+    )
+
+    assert result.rows_written == 2
+    assert {row[5] for row in table.added_rows} == {
+        "schwab-fill-1",
+        "schwab-fill-2",
+    }
+
+
+def test_schwab_reimport_matches_blank_lot_id_without_backfill(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+    ]
+    table = FakeTable(
+        headers,
+        [
+            [
+                "SPY",
+                "SPY",
+                date(2024, 1, 2),
+                "B",
+                1.0,
+                None,
+                None,
+                "Open",
+                "Fidelity",
+                "",
+            ]
+        ],
+    )
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(lot_id="schwab-open-1")
+    close.close_event_id = "schwab-close-1"
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close], require_lot_id=True
+    )
+
+    assert result.rows_written == 1
+    assert result.unreconciled_closes == []
+    assert table.rows_by_number[2].values[10] == ""
+    assert table.rows_by_number[2].values[6] == 3.0
+
+
+def test_schwab_reimport_dedups_existing_open_with_blank_lot_id(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Status",
+        "Account",
+        "Lot ID",
+        "Close Event ID",
+    ]
+    existing = [
+        "SPY",
+        "SPY",
+        date(2024, 1, 2),
+        "B",
+        1.0,
+        "Open",
+        "Fidelity",
+        "",
+    ]
+    table = FakeTable(headers, [existing.copy()])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    reopened = _trade(lot_id="schwab-open-1")
+    reopened.close_date = None
+    reopened.exit_price = None
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [reopened], require_lot_id=True
+    )
+
+    assert result.rows_written == 0
+    assert result.skipped_duplicates == 1
+    assert table.DataBodyRange.Value == [existing]
+
+
+def test_schwab_reimport_dedups_close_against_blank_lot_without_close_event_id(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+    ]
+    existing = [
+        "SPY",
+        "SPY",
+        date(2024, 1, 2),
+        "B",
+        1.0,
+        None,
+        None,
+        "Open",
+        "Fidelity",
+        "",
+    ]
+    table = FakeTable(headers, [existing.copy()])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(lot_id="schwab-open-1")
+    close.close_event_id = "schwab-close-1"
+
+    first = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close], require_lot_id=True
+    )
+    table.DataBodyRange.Value = [
+        [_row_value(row, index) for index in range(1, len(headers) + 1)]
+        for row in table.DataBodyRange.Value
+    ]
+    repeated = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close], require_lot_id=True
+    )
+
+    assert first.rows_written == 1
+    assert repeated.rows_written == 0
+    assert repeated.skipped_duplicates == 1
+    assert len(table.DataBodyRange.Value) == 1
+    assert table.DataBodyRange.Value[0][9] == ""
+
+
+def test_fidelity_close_with_different_nonblank_lot_id_is_not_deduplicated(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+        "Close Event ID",
+    ]
+    existing = [
+        "SPY",
+        "SPY",
+        date(2024, 1, 1),
+        "B",
+        1.0,
+        3.0,
+        date(2024, 1, 5),
+        "Closed",
+        "Fidelity",
+        "older-opening-lot",
+        "",
+    ]
+    table = FakeTable(headers, [existing.copy()])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(
+        open_date=date(2024, 1, 2),
+        lot_id="new-opening-lot",
+    )
+    close.close_event_id = "new-close-event"
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close], require_lot_id=False
+    )
+
+    assert result.rows_written == 1
+    assert result.skipped_duplicates == 0
+    assert len(table.added_rows) == 1
+    assert table.added_rows[0][10] == "new-opening-lot"
+    assert table.added_rows[0][11] == "new-close-event"
+
+
+
+
+
+def test_schwab_flags_ambiguous_blank_lot_rows_for_review(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+    ]
+    open_row = [
+        "SPY",
+        "SPY",
+        date(2024, 1, 2),
+        "B",
+        1.0,
+        None,
+        None,
+        "Open",
+        "Fidelity",
+        "",
+    ]
+    table = FakeTable(headers, [open_row.copy(), open_row.copy()])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(lot_id="schwab-open-1")
+    close.close_event_id = "schwab-close-1"
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close], require_lot_id=True
+    )
+
+    assert result.rows_written == 0
+    assert len(result.unreconciled_closes) == 1
+    assert "multiple historical open rows" in result.unreconciled_closes[0][1]
+    assert table.DataBodyRange.Value == [open_row, open_row]
+
+
+def test_schwab_flags_ambiguous_blank_lot_rows_for_close_only_fill(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+    ]
+    open_row = [
+        "SPY",
+        "SPY",
+        date(2024, 1, 2),
+        "B",
+        1.0,
+        None,
+        None,
+        "Open",
+        "Fidelity",
+        "",
+    ]
+    table = FakeTable(headers, [open_row.copy(), open_row.copy()])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(open_date=None, lot_id="schwab-close-1")
+    close.close_event_id = "schwab-close-1"
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close], require_lot_id=True
+    )
+
+    assert result.rows_written == 0
+    assert len(result.unreconciled_closes) == 1
+    assert "close-only fill" in result.unreconciled_closes[0][1]
+    assert table.DataBodyRange.Value == [open_row, open_row]
+
+
+def test_schwab_close_only_uses_fifo_when_persisted_dates_are_distinct(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+    ]
+    old_row = [
+        "SPY",
+        "SPY",
+        date(2024, 1, 2),
+        "B",
+        1.0,
+        None,
+        None,
+        "Open",
+        "Fidelity",
+        "lot-old",
+    ]
+    new_row = [*old_row]
+    new_row[2] = date(2024, 1, 3)
+    new_row[9] = "lot-new"
+    table = FakeTable(headers, [old_row.copy(), new_row.copy()])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(open_date=None, lot_id="schwab-close-1")
+    close.close_event_id = "schwab-close-1"
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close], require_lot_id=True
+    )
+
+    assert result.rows_written == 1
+    assert result.unreconciled_closes == []
+    assert table.rows_by_number[2].values[6] == 3.0
+    assert table.rows_by_number[3].values[6] is None
+    assert table.rows_by_number[2].values[10] == "lot-old"
+
+
+def test_schwab_close_only_flags_unknown_fifo_date(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+    ]
+    dated_row = [
+        "SPY",
+        "SPY",
+        date(2024, 1, 2),
+        "B",
+        1.0,
+        None,
+        None,
+        "Open",
+        "Fidelity",
+        "lot-dated",
+    ]
+    unknown_row = [*dated_row]
+    unknown_row[2] = None
+    unknown_row[9] = "lot-unknown"
+    table = FakeTable(headers, [dated_row.copy(), unknown_row.copy()])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(open_date=None, lot_id="schwab-close-1")
+    close.close_event_id = "schwab-close-1"
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close], require_lot_id=True
+    )
+
+    assert result.rows_written == 0
+    assert len(result.unreconciled_closes) == 1
+    assert "unique, parseable FIFO order" in result.unreconciled_closes[0][1]
+    assert table.DataBodyRange.Value == [dated_row, unknown_row]
+
+
+def test_schwab_close_only_flags_only_candidate_with_unknown_date(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+    ]
+    unknown_row = [
+        "SPY",
+        "SPY",
+        None,
+        "B",
+        1.0,
+        None,
+        None,
+        "Open",
+        "Fidelity",
+        "lot-unknown",
+    ]
+    table = FakeTable(headers, [unknown_row.copy()])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(open_date=None, lot_id="schwab-close-1")
+    close.close_event_id = "schwab-close-1"
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close], require_lot_id=True
+    )
+
+    assert result.rows_written == 0
+    assert len(result.unreconciled_closes) == 1
+    assert "unique, parseable FIFO order" in result.unreconciled_closes[0][1]
+    assert table.DataBodyRange.Value == [unknown_row]
+
+
+def test_lot_only_keys_preserve_distinct_closes_and_open_identity() -> None:
+    first = _trade(lot_id="lot-1", quantity=1.0)
+    first.close_event_id = "close-1"
+    second = _trade(lot_id="lot-1", quantity=1.0)
+    second.exit_price = 4.0
+    second.close_event_id = "close-2"
+    headers = ["Stock", "Open Date", "B/S", "C", "Exit Price", "Close Date", "Lot ID"]
+
+    assert writer._make_dedup_key(first, headers) != writer._make_dedup_key(
+        second, headers
+    )
+
+    table = FakeTable(
+        headers,
+        [
+            [
+                "SPY",
+                date(2024, 1, 2),
+                "B",
+                1.0,
+                3.0,
+                date(2024, 1, 5),
+                "lot-1",
+            ]
+        ],
+    )
+    existing = writer._existing_dedup_keys(table, headers)
+
+    assert "lotid:lot-1" in existing
+    assert writer._make_dedup_key(first, headers) in existing
+
+    headers_with_close_id = headers + ["Close Event ID"]
+    first.close_event_id = "close-1"
+    table_with_close_id = FakeTable(
+        headers_with_close_id,
+        [
+            [
+                "SPY",
+                date(2024, 1, 2),
+                "B",
+                1.0,
+                3.0,
+                date(2024, 1, 5),
+                "lot-1",
+                "close-1",
+            ]
+        ],
+    )
+    existing_with_close_id = writer._existing_dedup_keys(
+        table_with_close_id, headers_with_close_id
+    )
+    assert "lotid:lot-1" in existing_with_close_id
+    assert writer._make_dedup_key(first, headers_with_close_id) in existing_with_close_id
+
+
+def test_schwab_overlap_uses_persisted_lot_id_for_same_day_lots(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "Premium",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+        "Close Event ID",
+    ]
+    table = FakeTable(headers, [])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+
+    first_export = (
+        "Account Trade History\n"
+        "Exec Time,Side,Qty,Pos Effect,Symbol,Price,Order #\n"
+        "04/01/2024 10:00:01,BUY,100,TO OPEN,AMD,150,O-1\n"
+        "04/01/2024 10:00:02,BUY,100,TO OPEN,AMD,150,O-2\n"
+        "Cash Balance\n"
+        "Date,Time,Type,Description\n"
+    )
+    first_trades = match_trades(
+        parse_schwab_csv_detailed(first_export, account="Schwab IRA").events
+    )
+    assert writer.write_trades_detailed(workbook_path, TABLE_NAME, first_trades).rows_written == 2
+    table.DataBodyRange.Value = [
+        [_row_value(row, index) for index in range(1, len(headers) + 1)]
+        for row in table.DataBodyRange.Value
+    ]
+
+    overlapping_export = first_export.replace(
+        "Cash Balance",
+        "04/02/2024 10:00:00,SELL,100,TO CLOSE,AMD,155,C-1\nCash Balance",
+    )
+    overlapping_trades = match_trades(
+        parse_schwab_csv_detailed(overlapping_export, account="Schwab IRA").events
+    )
+    closed_trade = next(trade for trade in overlapping_trades if trade.close_date)
+    col_indices = {
+        name: headers.index(name) if name in headers else None
+        for name in writer.DEDUP_COLUMNS
+    }
+    row_matches = [
+        writer._row_matches_trade(
+            row,
+            headers,
+            closed_trade,
+            col_indices,
+            headers.index("Stock Symbol"),
+            headers.index("Account"),
+        )
+        for row in table.DataBodyRange.Value
+    ]
+    assert writer._find_existing_row_to_update(
+        table, headers, closed_trade
+    ) is not None, (
+        closed_trade.lot_id,
+        [trade.lot_id for trade in first_trades],
+        row_matches,
+        table.DataBodyRange.Value,
+    )
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, overlapping_trades
+    )
+
+    assert result.rows_written == 1
+    persisted = table.DataBodyRange.Value
+    closed = [row for row in persisted if row[6] == 155.0]
+    assert len(closed) == 1, persisted
+    assert closed[0][10] == first_trades[0].lot_id
+    assert closed[0][11].startswith("schwab-")
+    assert sum(row[8] == "Open" for row in persisted) == 1
+
+
+def test_write_trades_dedups_legacy_closed_row_with_blank_close_event_id(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Lot ID",
+        "Close Event ID",
+    ]
+    table = FakeTable(
+        headers,
+        [["SPY", date(2024, 1, 2), "B", 1.0, 3.0, date(2024, 1, 5), "lot-1", ""]],
+    )
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+
+    trade = _trade(lot_id="lot-1")
+    trade.close_event_id = "schwab-close-1"
+
+    result = writer.write_trades_detailed(workbook_path, TABLE_NAME, [trade])
+
+    assert result.rows_written == 0
+    assert result.skipped_duplicates == 1
 
 
 @pytest.mark.parametrize("cover_quantity", [4, 10])

@@ -71,12 +71,17 @@ def test_run_pipeline_uses_broker_adapter_and_writer(monkeypatch: Any, tmp_path:
         return MatchResult(trades=trades, skipped_duplicates=0, open_positions=1)
 
     def fake_write_trades(
-        path: Path, table_name: str, input_trades: list[CanonicalTrade], ticker_prompt: Any = None
+        path: Path,
+        table_name: str,
+        input_trades: list[CanonicalTrade],
+        ticker_prompt: Any = None,
+        require_lot_id: bool = False,
     ) -> WriteResult:
         captured["write_path"] = path
         captured["table_name"] = table_name
         captured["trades"] = input_trades
         captured["ticker_prompt"] = ticker_prompt
+        captured["require_lot_id"] = require_lot_id
         return WriteResult(rows_written=len(input_trades), failed_conversions=[])
 
     monkeypatch.setitem(main.ADAPTERS, "fake", fake_adapter)
@@ -167,7 +172,11 @@ def test_run_pipeline_skips_ignored_tickers(monkeypatch: Any, tmp_path: Path) ->
         )], skipped_duplicates=0, open_positions=0)
 
     def fake_write_trades(
-        path: Path, table_name: str, input_trades: list[CanonicalTrade], ticker_prompt: Any = None
+        path: Path,
+        table_name: str,
+        input_trades: list[CanonicalTrade],
+        ticker_prompt: Any = None,
+        require_lot_id: bool = False,
     ) -> WriteResult:
         return WriteResult(rows_written=len(input_trades), failed_conversions=[])
 
@@ -196,6 +205,46 @@ def test_run_pipeline_rejects_unsupported_broker(tmp_path: Path) -> None:
         )
 
 
+def test_schwab_adapter_is_registered() -> None:
+    assert "schwab" in main.ADAPTERS
+
+
+def test_run_pipeline_defaults_schwab_account_label(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    csv_path = tmp_path / "input.csv"
+    workbook_path = tmp_path / "ledger.xlsx"
+    csv_path.write_text("example", encoding="utf-8")
+    captured: dict[str, Any] = {}
+
+    def fake_adapter(
+        content: str, symbol_prompt: Any = None, account: str | None = None
+    ) -> FidelityParseResult:
+        captured["account"] = account
+        return FidelityParseResult(events=[])
+
+    monkeypatch.setitem(main.ADAPTERS, "schwab", fake_adapter)
+    monkeypatch.setattr(
+        main,
+        "match_trades_with_summary",
+        lambda _events: MatchResult(trades=[], skipped_duplicates=0, open_positions=0),
+    )
+    monkeypatch.setattr(
+        main,
+        "write_trades_detailed",
+        lambda *_args, **_kwargs: WriteResult(rows_written=0, failed_conversions=[]),
+    )
+
+    main.run_pipeline(
+        broker="SCHWAB",
+        csv_path=csv_path,
+        workbook_path=workbook_path,
+        table_name="Trades",
+    )
+
+    assert captured["account"] == "Schwab"
+
+
 def test_run_pipeline_uses_explicit_account_when_provided(monkeypatch: Any, tmp_path: Path) -> None:
     csv_path = tmp_path / "input.csv"
     workbook_path = tmp_path / "ledger.xlsx"
@@ -211,7 +260,11 @@ def test_run_pipeline_uses_explicit_account_when_provided(monkeypatch: Any, tmp_
         return MatchResult(trades=[], skipped_duplicates=0, open_positions=0)
 
     def fake_write_trades(
-        path: Path, table_name: str, input_trades: list[CanonicalTrade], ticker_prompt: Any = None
+        path: Path,
+        table_name: str,
+        input_trades: list[CanonicalTrade],
+        ticker_prompt: Any = None,
+        require_lot_id: bool = False,
     ) -> WriteResult:
         return WriteResult(rows_written=0, failed_conversions=[])
 
@@ -245,7 +298,11 @@ def test_run_pipeline_defaults_account_to_broker_when_omitted(monkeypatch: Any, 
         return MatchResult(trades=[], skipped_duplicates=0, open_positions=0)
 
     def fake_write_trades(
-        path: Path, table_name: str, input_trades: list[CanonicalTrade], ticker_prompt: Any = None
+        path: Path,
+        table_name: str,
+        input_trades: list[CanonicalTrade],
+        ticker_prompt: Any = None,
+        require_lot_id: bool = False,
     ) -> WriteResult:
         return WriteResult(rows_written=0, failed_conversions=[])
 
@@ -513,3 +570,78 @@ def test_main_reports_symbol_parse_failure_details(
     assert "Warning:" in output
     assert "Symbol parse failed for record" in output
     assert "HON2270115C250" in output
+
+
+def test_main_reports_schwab_parse_warnings(
+    monkeypatch: Any, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        main,
+        "run_pipeline",
+        lambda **_kwargs: main.PipelineResult(
+            rows_ingested=1,
+            rows_skipped=0,
+            open_positions=1,
+            parse_warnings=[
+                "Cash Balance TRD row 8 had no unambiguous Account Trade History fill"
+            ],
+        ),
+    )
+
+    assert main.main(
+        [
+            "schwab",
+            str(tmp_path / "statement.csv"),
+            "--workbook",
+            str(tmp_path / "ledger.xlsx"),
+            "--table",
+            "Trades",
+        ]
+    ) == 0
+    assert "no unambiguous Account Trade History fill" in capsys.readouterr().out
+
+
+def test_run_pipeline_explicitly_requires_lot_id_for_schwab(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    csv_path = tmp_path / "input.csv"
+    workbook_path = tmp_path / "ledger.xlsx"
+    csv_path.write_text("example", encoding="utf-8")
+    captured: dict[str, Any] = {}
+
+    def fake_adapter(
+        content: str, symbol_prompt: Any = None, account: str | None = None
+    ) -> FidelityParseResult:
+        return FidelityParseResult(events=[])
+
+    def fake_writer(
+        path: Path,
+        table_name: str,
+        trades: list[CanonicalTrade],
+        ticker_prompt: Any = None,
+        require_lot_id: bool = False,
+    ) -> WriteResult:
+        captured["require_lot_id"] = require_lot_id
+        return WriteResult(rows_written=0, failed_conversions=[], review_warnings=[
+            "Historical blank Lot ID candidates are ambiguous; record needs review"
+        ])
+
+    monkeypatch.setitem(main.ADAPTERS, "schwab", fake_adapter)
+    monkeypatch.setattr(
+        main,
+        "match_trades_with_summary",
+        lambda _events: MatchResult(trades=[], skipped_duplicates=0, open_positions=0),
+    )
+    monkeypatch.setattr(main, "write_trades_detailed", fake_writer)
+
+    result = main.run_pipeline(
+        broker="schwab",
+        csv_path=csv_path,
+        workbook_path=workbook_path,
+        table_name="Trades",
+    )
+
+    assert captured["require_lot_id"] is True
+    assert result.parse_warnings == [
+        "Historical blank Lot ID candidates are ambiguous; record needs review"
+    ]
