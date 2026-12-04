@@ -444,6 +444,92 @@ def test_lot_only_keys_preserve_distinct_closes_and_open_identity() -> None:
     assert writer._make_dedup_key(first, headers_with_close_id) in existing_with_close_id
 
 
+def test_schwab_overlap_uses_persisted_lot_id_for_same_day_lots(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "Premium",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+        "Close Event ID",
+    ]
+    table = FakeTable(headers, [])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+
+    first_export = (
+        "Account Trade History\n"
+        "Exec Time,Side,Qty,Pos Effect,Symbol,Price,Order #\n"
+        "04/01/2024 10:00:01,BUY,100,TO OPEN,AMD,150,O-1\n"
+        "04/01/2024 10:00:02,BUY,100,TO OPEN,AMD,150,O-2\n"
+        "Cash Balance\n"
+        "Date,Time,Type,Description\n"
+    )
+    first_trades = match_trades(
+        parse_schwab_csv_detailed(first_export, account="Schwab IRA").events
+    )
+    assert writer.write_trades_detailed(workbook_path, TABLE_NAME, first_trades).rows_written == 2
+    table.DataBodyRange.Value = [
+        [_row_value(row, index) for index in range(1, len(headers) + 1)]
+        for row in table.DataBodyRange.Value
+    ]
+
+    overlapping_export = first_export.replace(
+        "Cash Balance",
+        "04/02/2024 10:00:00,SELL,100,TO CLOSE,AMD,155,C-1\nCash Balance",
+    )
+    overlapping_trades = match_trades(
+        parse_schwab_csv_detailed(overlapping_export, account="Schwab IRA").events
+    )
+    closed_trade = next(trade for trade in overlapping_trades if trade.close_date)
+    col_indices = {
+        name: headers.index(name) if name in headers else None
+        for name in writer.DEDUP_COLUMNS
+    }
+    row_matches = [
+        writer._row_matches_trade(
+            row,
+            headers,
+            closed_trade,
+            col_indices,
+            headers.index("Stock Symbol"),
+            headers.index("Account"),
+        )
+        for row in table.DataBodyRange.Value
+    ]
+    assert writer._find_existing_row_to_update(
+        table, headers, closed_trade
+    ) is not None, (
+        closed_trade.lot_id,
+        [trade.lot_id for trade in first_trades],
+        row_matches,
+        table.DataBodyRange.Value,
+    )
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, overlapping_trades
+    )
+
+    assert result.rows_written == 1
+    persisted = table.DataBodyRange.Value
+    closed = [row for row in persisted if row[6] == 155.0]
+    assert len(closed) == 1, persisted
+    assert closed[0][10] == first_trades[0].lot_id
+    assert closed[0][11].startswith("schwab-")
+    assert sum(row[8] == "Open" for row in persisted) == 1
+
+
 def test_write_trades_dedups_legacy_closed_row_with_blank_close_event_id(
     monkeypatch: Any, tmp_path: Path
 ) -> None:

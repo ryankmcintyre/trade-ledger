@@ -29,8 +29,8 @@ def test_schwab_parses_authoritative_fills_and_correlated_fees() -> None:
             "01/02/2024 10:00:45,BUY,100,TO OPEN,AAPL,,,,100.00,999.00,O-1\n"
             "01/03/2024 10:01:45,SELL,100,TO CLOSE,AAPL,,,,102.00,999.00,O-2\n",
             "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount,Balance\n"
-            "01/02/2024,10:00:01,TRD,R-1,BOT +100 AAPL @100.00,0.25,-0.75,-10001.00,0\n"
-            "01/03/2024,10:01:02,TRD,R-2,SOLD -100 AAPL @102.00,0.25,0.75,10199.00,0\n",
+            "01/02/2024,10:00:01,TRD,R-1,BOT +100 AAPL @100.00,-0.25,-0.75,-10000.00,\n"
+            "01/03/2024,10:01:02,TRD,R-2,SOLD -100 AAPL @102.00,-0.25,-0.75,10200.00,\n",
         ),
         account="Roth",
     )
@@ -54,8 +54,8 @@ def test_schwab_normalizes_structured_options_and_short_positions() -> None:
             "01/19/2024 14:01:02,SELL,2,TO OPEN,SPY,01/26/2024,480,PUT,1.25,9.99,O-1\n"
             "01/19/2024 14:02:03,BUY,1,TO CLOSE,SPY,01/26/2024,480,PUT,0.75,9.99,O-2\n",
             "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount,Balance\n"
-            "01/19/2024,14:01:03,TRD,R-1,SOLD -2 SPY 01/26/2024 480 PUT @1.25,0.10,1.30,248.60,0\n"
-            "01/19/2024,14:02:04,TRD,R-2,BOT +1 SPY 01/26/2024 480 PUT @0.75,0.05,0.65,-75.70,0\n",
+            "01/19/2024,14:01:03,TRD,R-1,SOLD -2 SPY 01/26/2024 480 PUT @1.25,-0.10,-1.30,250.00,\n"
+            "01/19/2024,14:02:04,TRD,R-2,BOT +1 SPY 01/26/2024 480 PUT @0.75,-0.05,-0.65,-75.00,\n",
         )
     )
 
@@ -114,14 +114,14 @@ def test_schwab_reports_unmatched_and_nonadditive_cash_fees() -> None:
     content = _statement(
         "07/01/2024 10:00:00,BUY,100,TO OPEN,AAPL,,,,200.00,0,O-1\n",
         "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount,Balance\n"
-        "07/01/2024,10:00:01,TRD,R-1,BOT +100 AAPL @200.00,0.10,0.20,-20001.00,0\n"
-        "07/01/2024,10:01:00,TRD,R-2,BOT +100 MSFT @400.00,0.10,0.20,-40000.30,0\n",
+        "07/01/2024,10:00:01,TRD,R-1,BOT +100 AAPL @200.00,-0.10,-0.20,-20000.00,10000.00\n"
+        "07/01/2024,10:01:00,TRD,R-2,BOT +100 MSFT @400.00,-0.10,-0.20,-40000.00,30000.00\n",
     )
 
     result = parse_schwab_csv_detailed(content)
 
     assert result.events[0].fees is None
-    assert any("do not reconcile" in warning for warning in result.warnings)
+    assert any("balance delta" in warning for warning in result.warnings)
     assert any("no unambiguous" in warning for warning in result.warnings)
 
 
@@ -193,3 +193,92 @@ def test_schwab_ignores_out_of_scope_lifecycle_rows_with_warning() -> None:
     assert len(result.events) == 1
     assert result.events[0].effect == "OPEN"
     assert any("manual reconciliation" in warning for warning in result.warnings)
+
+
+def test_schwab_parses_padded_section_layout_and_dd_mon_yy_options() -> None:
+    content = (
+        ",Account Statement,,,,\n"
+        ",Account Trade History,,,,,,,,,,,\n"
+        ",Exec Time,,Side,,Qty,,Pos Effect,,Symbol,,Exp,,Strike,,Type,,Price,,Net Price,,\n"
+        ",19-Jan-24 10:00,,BUY,,1,,TO OPEN,,SPY,,26-Jan-24,,480,,CALL,,1.25,,9.99,,\n"
+        "\n"
+        ",Cash Balance,,,,,,,,\n"
+        ",Date,,Time,,Type,,Description,,Misc Fees,,Commissions & Fees,,Amount,,Balance,,\n"
+    )
+
+    result = parse_schwab_csv_detailed(content)
+
+    assert len(result.events) == 1
+    assert result.events[0].symbol == "SPY 240126C00480000"
+    assert result.events[0].exp_date == date(2024, 1, 26)
+    assert result.events[0].trade_date == date(2024, 1, 19)
+
+
+def test_schwab_accepts_gross_amount_and_negative_additive_fee_columns() -> None:
+    content = _statement(
+        "01/02/2024 10:00:45,BUY,100,TO OPEN,AAPL,,,,100.00,999.00,O-1\n",
+        "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount,Balance\n"
+        "01/02/2024,10:00:01,TRD,R-1,BOT +100 AAPL @100.00,-0.25,-0.75,-10000.00,9000.00\n"
+        "01/02/2024,09:00:00,BAL,B-1,OPENING BALANCE,0,0,0,19001.00\n",
+    )
+
+    result = parse_schwab_csv_detailed(content)
+
+    assert result.warnings == []
+    assert result.events[0].fees == 1.0
+
+
+def test_schwab_uses_unambiguous_cash_seconds_for_same_minute_ordering() -> None:
+    content = _statement(
+        # Account Trade History is newest-first and has minute precision.
+        "05/01/2024 10:00,BUY,100,TO OPEN,MSFT,,,,406.00,0,REOPEN\n"
+        "05/01/2024 10:00,SELL,100,TO CLOSE,MSFT,,,,405.00,0,CLOSE\n"
+        "05/01/2024 09:59,BUY,100,TO OPEN,MSFT,,,,400.00,0,OPEN\n",
+        "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount,Balance\n"
+        "05/01/2024,10:00:55,TRD,R-1,BOT +100 MSFT @406.00,0,0,-40600.00,\n"
+        "05/01/2024,10:00:05,TRD,R-2,SOLD -100 MSFT @405.00,0,0,40500.00,\n",
+    )
+
+    result = parse_schwab_csv_detailed(content)
+    trades = match_trades_with_summary(list(reversed(result.events))).trades
+    ordered_times = [event.execution_time for event in result.events]
+
+    assert result.warnings == []
+    assert ordered_times[:2] == [datetime(2024, 5, 1, 10, 0, 55), datetime(2024, 5, 1, 10, 0, 5)]
+    closed = next(trade for trade in trades if trade.close_date is not None)
+    reopened = next(trade for trade in trades if trade.premium == 406.0)
+    assert closed.premium == 400.0
+    assert reopened.close_date is None
+    assert all("10:00:" not in event.lot_id for event in result.events)
+
+
+def test_schwab_cash_fee_matches_exact_option_contract_once() -> None:
+    result = parse_schwab_csv_detailed(
+        _statement(
+            "05/01/2024 10:00:00,BUY,1,TO OPEN,SPY,05/17/2024,50,CALL,2.00,9,O-50\n"
+            "05/01/2024 10:00:00,BUY,1,TO OPEN,SPY,05/17/2024,150,CALL,2.00,9,O-150\n",
+            "Date,Time,Type,Ref #,Description,Misc Fees,Commissions & Fees,Amount,Balance\n"
+            "05/01/2024,10:00:01,TRD,R-1,BOT +1 SPY 17 MAY 24 150 CALL @2.00,-0.10,-0.20,-200.00,\n",
+        )
+    )
+
+    events = {event.strike: event for event in result.events}
+    assert events[150.0].fees == pytest.approx(0.3)
+    assert events[50.0].fees is None
+    assert any("no unambiguous Cash Balance fee" in warning for warning in result.warnings)
+
+
+@pytest.mark.parametrize(
+    ("type_value", "expiration", "strike"),
+    [("CALL", "", "150"), ("OPTION", "17-May-24", ""), ("FUTURE", "", "")],
+)
+def test_schwab_rejects_incomplete_options_and_unsupported_instruments(
+    type_value: str, expiration: str, strike: str
+) -> None:
+    row = (
+        f"05/01/2024 10:00:00,BUY,1,TO OPEN,SPY,{expiration},{strike},"
+        f"{type_value},2.00,9,O-1\n"
+    )
+
+    with pytest.raises(SchwabParseError, match=r"option row|unsupported instrument"):
+        parse_schwab_csv_detailed(_statement(row))

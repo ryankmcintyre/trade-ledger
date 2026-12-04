@@ -742,6 +742,18 @@ def _find_existing_row_to_update(
     if not option_candidates:
         return None
 
+    lot_id_index = headers.index(LOT_ID_COLUMN) if LOT_ID_COLUMN in headers else None
+    if lot_id_index is not None and trade.open_date is not None and trade.lot_id:
+        identity_candidates = [
+            (idx, row)
+            for idx, row in option_candidates
+            if lot_id_index < len(row) and str(row[lot_id_index] or "") == trade.lot_id
+        ]
+        if len(identity_candidates) == 1:
+            return identity_candidates[0]
+        if identity_candidates:
+            option_candidates = identity_candidates
+
     if trade.open_date is None:
         # TODO: Without a broker open-lot reference, reconcile close-only trades
         # FIFO; ties are resolved by table order.
@@ -999,6 +1011,8 @@ def _row_matches_trade(
                 row_open_date = _excel_serial_to_date(float(row_open_date_value))
             elif hasattr(row_open_date_value, "date") and callable(getattr(row_open_date_value, "date", None)):
                 row_open_date = row_open_date_value.date()
+            elif isinstance(row_open_date_value, date):
+                row_open_date = row_open_date_value
             else:
                 row_open_date = None
             if row_open_date is None:

@@ -22,10 +22,24 @@ DATE_TIME_FORMATS = (
     "%m/%d/%Y %H:%M",
     "%m/%d/%y %H:%M",
     "%Y-%m-%d %H:%M",
+    "%d-%b-%y %H:%M:%S",
+    "%d-%b-%Y %H:%M:%S",
+    "%d-%b-%y %H:%M",
+    "%d-%b-%Y %H:%M",
 )
 DATE_FORMATS = ("%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d", "%b %d %Y", "%b %d, %Y")
 TIME_FORMATS = ("%H:%M:%S", "%H:%M", "%I:%M:%S %p", "%I:%M %p")
-OPTION_DATE_FORMATS = ("%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d", "%b %d %Y", "%d %b %Y", "%d %b %y")
+OPTION_DATE_FORMATS = (
+    "%m/%d/%Y",
+    "%m/%d/%y",
+    "%Y-%m-%d",
+    "%b %d %Y",
+    "%b %d %y",
+    "%d %b %Y",
+    "%d %b %y",
+    "%d-%b-%Y",
+    "%d-%b-%y",
+)
 
 TRADE_REQUIRED_COLUMNS = ("execution time", "side", "position effect", "quantity", "symbol", "price")
 CASH_REQUIRED_COLUMNS = ("date", "type", "description")
@@ -43,6 +57,8 @@ class _TradeFill:
     event: RawEvent
     reference: str
     raw_quantity: float
+    source_execution_time: datetime
+    source_has_seconds: bool
 
 
 @dataclass(slots=True)
@@ -57,6 +73,7 @@ class _CashRecord:
     reference: str
     key: tuple[object, ...]
     description: str
+    signed_fees: float
 
 
 def parse_schwab_csv_detailed(
@@ -80,6 +97,7 @@ def parse_schwab_csv_detailed(
     trade_fills, trade_warnings = _parse_trade_rows(rows, trade_rows, resolved_account)
     fee_records, fee_warnings = _parse_cash_rows(rows, cash_rows)
     trade_warnings.extend(_correlate_fees(trade_fills, fee_records))
+    trade_warnings.extend(_unresolved_ordering_warnings(trade_fills))
     _assign_fill_identities(trade_fills, resolved_account)
     return ParseResult(
         events=[fill.event for fill in trade_fills],
@@ -100,13 +118,20 @@ def _locate_section(rows: list[list[str]], section: str) -> tuple[int, int] | No
     for index, row in enumerate(rows):
         joined = " ".join(cell.strip() for cell in row if cell.strip()).casefold()
         if joined == normalized or joined.startswith(f"{normalized}:"):
-            header_index = next((candidate for candidate in range(index + 1, len(rows)) if rows[candidate]), None)
+            header_index = next(
+                (
+                    candidate
+                    for candidate in range(index + 1, len(rows))
+                    if any(cell.strip() for cell in rows[candidate])
+                ),
+                None,
+            )
             if header_index is None:
                 raise SchwabParseError(f"Missing {section.title()} header row")
             end = len(rows)
             for candidate in range(header_index + 1, len(rows)):
                 candidate_text = " ".join(cell.strip() for cell in rows[candidate]).strip().casefold()
-                if not candidate_text or candidate_text in KNOWN_SECTIONS:
+                if candidate_text in KNOWN_SECTIONS:
                     end = candidate
                     break
             return header_index, end
@@ -260,15 +285,38 @@ def _parse_trade_row(
         execution_time=execution_time,
         execution_order=row_number,
     )
-    return _TradeFill(row_number, event, reference, raw_quantity)
+    source_has_seconds = bool(
+        re.search(r"\b\d{1,2}:\d{2}:\d{2}\b", f"{date_text} {time_text}")
+    )
+    return _TradeFill(
+        row_number,
+        event,
+        reference,
+        raw_quantity,
+        execution_time,
+        source_has_seconds,
+    )
 
 
 def _parse_instrument(
     symbol: str, expiration: str, strike: str, option_type: str
 ) -> dict[str, object]:
     option_marker = (option_type or "").strip().upper()
-    if expiration and strike and option_marker:
-        normalized_type = _normalize_option_letter(option_marker)
+    option_types = {"C", "CALL", "P", "PUT", "OPTION"}
+    equity_types = {"", "STOCK", "ETF", "EQUITY", "EQUITIES"}
+
+    if option_marker in option_types and _looks_like_full_option(symbol):
+        return _normalize_full_option_symbol(symbol)
+    if option_marker in option_types or expiration or strike:
+        if not expiration or not strike:
+            raise SchwabParseError(
+                "option row requires both expiration and strike (or a full option symbol)"
+            )
+        normalized_type = (
+            _normalize_option_letter(option_marker)
+            if option_marker in {"C", "CALL", "P", "PUT"}
+            else _option_letter_from_symbol(symbol)
+        )
         exp_date = _parse_option_date(expiration)
         strike_value = _parse_float(strike)
         candidate = (
@@ -278,8 +326,9 @@ def _parse_instrument(
         return _normalize_option_symbol(candidate)
 
     if _looks_like_full_option(symbol):
-        full_option = re.sub(r"\s+(CALL|PUT)$", lambda match: f" {match.group(1)[0]}", symbol.strip().upper())
-        return _normalize_option_symbol(full_option)
+        return _normalize_full_option_symbol(symbol)
+    if option_marker not in equity_types:
+        raise SchwabParseError(f"unsupported instrument type {option_type!r}")
 
     normalized_symbol = symbol.strip().upper()
     if not normalized_symbol:
@@ -299,6 +348,28 @@ def _looks_like_full_option(symbol: str) -> bool:
         re.search(r"\d{6}[CP]\d{8}$", normalized)
         or re.search(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b.*\b[CP]\b", normalized)
         or re.search(r"\b(?:CALL|PUT)\b", normalized)
+    )
+
+
+def _normalize_full_option_symbol(symbol: str) -> dict[str, object]:
+    full_option = re.sub(
+        r"\s+(CALL|PUT)$",
+        lambda match: f" {match.group(1)[0]}",
+        symbol.strip().upper(),
+    )
+    return _normalize_option_symbol(full_option)
+
+
+def _option_letter_from_symbol(symbol: str) -> str:
+    upper = symbol.strip().upper()
+    match = re.search(r"(?:CALL|PUT)\b", upper)
+    if match:
+        return match.group(0)[0]
+    match = re.search(r"\d{6}([CP])\d{8}$", upper)
+    if match:
+        return match.group(1)
+    raise SchwabParseError(
+        f"option row with Type 'Option' requires CALL/PUT in symbol or full OCC symbol: {symbol!r}"
     )
 
 
@@ -391,20 +462,28 @@ def _parse_cash_rows(
     columns = _column_map(rows[header_index])
     records: list[_CashRecord] = []
     warnings: list[str] = []
-    for row_number, row in enumerate(rows[header_index + 1 : end], start=header_index + 2):
+    cash_rows = rows[header_index + 1 : end]
+    for offset, row in enumerate(cash_rows):
+        row_number = header_index + offset + 2
         if not any(cell.strip() for cell in row):
             continue
         if _get(row, columns, ("type",)).strip().upper() != "TRD":
             continue
         try:
-            records.append(_parse_cash_row(row, columns, row_number))
+            previous_balance = _next_available_balance(
+                cash_rows, columns, offset + 1
+            )
+            records.append(_parse_cash_row(row, columns, row_number, previous_balance))
         except (ValueError, TypeError) as exc:
             warnings.append(f"Cash Balance TRD row {row_number} could not be reconciled: {exc}")
     return records, warnings
 
 
 def _parse_cash_row(
-    row: list[str], columns: dict[str, int], row_number: int
+    row: list[str],
+    columns: dict[str, int],
+    row_number: int,
+    previous_balance: float | None,
 ) -> _CashRecord:
     date_text = _get(row, columns, ("date",))
     time_text = _get(row, columns, ("time",))
@@ -416,6 +495,7 @@ def _parse_cash_row(
         description
     )
     symbol = _get(row, columns, ("symbol", "underlying")) or _description_symbol(description)
+    contract_key = _description_contract_key(description, symbol)
     commission_text = _get(
         row, columns, ("commissions & fees", "commission & fees", "commission")
     )
@@ -424,18 +504,34 @@ def _parse_cash_row(
     misc_fees = _parse_fee(misc_fee_text)
     if not commission_text and not misc_fee_text:
         raise SchwabParseError("commission and fee values are blank")
+    signed_fees = commission + misc_fees
     expected_fee = abs(commission) + abs(misc_fees)
     amount_text = _get(row, columns, ("amount", "cash amount", "net cash"))
     if amount_text:
         amount = _parse_float(amount_text)
         gross = (-quantity if side == "BUY" else quantity) * price
         multiplier = 100.0 if _description_looks_like_option(description, symbol) else 1.0
-        actual_fee = gross * multiplier - amount
-        if abs(actual_fee - expected_fee) > 0.005:
+        if abs(gross * multiplier - amount) > 0.005:
             raise SchwabParseError(
-                "reported fee columns do not reconcile to the cash debit"
+                "AMOUNT does not reconcile to signed gross trade value"
             )
-    key = (execution_time.replace(second=0, microsecond=0), side, quantity, price)
+        balance = _parse_optional_float(
+            _get(row, columns, ("balance", "cash balance", "running balance"))
+        )
+        if balance is not None and previous_balance is not None:
+            balance_delta = balance - previous_balance
+            expected_delta = amount + signed_fees
+            if abs(balance_delta - expected_delta) > 0.005:
+                raise SchwabParseError(
+                    "reported fees do not reconcile to the running balance delta"
+                )
+    key = (
+        execution_time.replace(second=0, microsecond=0),
+        side,
+        quantity,
+        price,
+        contract_key,
+    )
     return _CashRecord(
         row_number,
         execution_time,
@@ -447,7 +543,21 @@ def _parse_cash_row(
         _get(row, columns, ("ref #", "reference #", "reference number", "transaction id")),
         key,
         description,
+        signed_fees,
     )
+
+
+def _next_available_balance(
+    rows: list[list[str]], columns: dict[str, int], start: int
+) -> float | None:
+    for row in rows[start:]:
+        value = _get(row, columns, ("balance", "cash balance", "running balance"))
+        if value:
+            try:
+                return _parse_float(value)
+            except SchwabParseError:
+                return None
+    return None
 
 
 def _parse_fee(value: str) -> float:
@@ -487,7 +597,49 @@ def _description_price(description: str) -> float:
 
 def _description_symbol(description: str) -> str:
     text = re.sub(rf"\b(?:BOT|BOUGHT|BUY|SOLD|SELL|SLD)\s+{FLOAT_RE}\s*", "", description, flags=re.I)
-    return re.split(r"\s+@\s*", text, maxsplit=1)[0].strip()
+    contract = re.split(r"\s+@\s*", text, maxsplit=1)[0].strip()
+    match = re.match(r"([A-Z0-9.]+)", contract, re.I)
+    if not match:
+        raise SchwabParseError("could not determine symbol from description")
+    return match.group(1).upper()
+
+
+def _description_contract_key(description: str, symbol: str) -> str:
+    occ_match = re.search(
+        r"(?P<underlying>[A-Z.]+)\s+(?P<occ>\d{6}[CP]\d{8})",
+        description.upper(),
+    )
+    if occ_match:
+        return str(_normalize_option_symbol(
+            f"{occ_match.group('underlying')} {occ_match.group('occ')}"
+        )["symbol"])
+
+    expiration_pattern = (
+        r"(?:\d{1,2}/\d{1,2}/\d{2,4}|\d{1,2}-[A-Z]{3}-\d{2,4}|"
+        r"\d{1,2}\s+[A-Z]{3}\s+\d{2,4}|[A-Z]{3}\s+\d{1,2}\s+\d{2,4})"
+    )
+    option_match = re.search(
+        rf"\b(?P<underlying>[A-Z.]+)\s+(?:100\s+)?"
+        rf"(?P<exp>{expiration_pattern})\s+"
+        rf"(?P<strike>{FLOAT_RE})\s+(?P<cp>CALL|PUT)\b",
+        description.upper(),
+    )
+    if option_match:
+        exp_date = _parse_option_date(option_match.group("exp").title())
+        cp = option_match.group("cp")[0]
+        strike = _parse_float(option_match.group("strike"))
+        return (
+            f"{option_match.group('underlying')} {exp_date.strftime('%y%m%d')}"
+            f"{cp}{int(round(strike * 1000)):08d}"
+        )
+
+    symbol_match = re.match(r"([A-Z0-9.]+)", symbol.strip().upper())
+    if not symbol_match:
+        raise SchwabParseError("could not normalize cash contract")
+    normalized = symbol_match.group(1)
+    if re.search(r"\b(?:CALL|PUT)\b", description.upper()):
+        raise SchwabParseError("could not parse full option contract from description")
+    return normalized
 
 
 def _description_looks_like_option(description: str, symbol: str) -> bool:
@@ -501,20 +653,28 @@ def _correlate_fees(fills: list[_TradeFill], records: list[_CashRecord]) -> list
         fill_groups[_trade_match_key(fill)].append(fill)
 
     warnings: list[str] = []
-    reconciled_record_ids: set[int] = set()
+    available_records = {id(record): record for record in records}
     for key, matched_fills in fill_groups.items():
         candidates = [
             record
-            for record in records
-            if record.key == key[:4]
-            if _record_matches_fill(record, matched_fills[0])
+            for record in available_records.values()
+            if record.key == key
         ]
         if not candidates:
+            if any(record.key[:4] == key[:4] for record in records):
+                warnings.extend(
+                    f"Account Trade History row {fill.row_number} had no unambiguous Cash Balance fee"
+                    for fill in matched_fills
+                )
             continue
         if len(candidates) != len(matched_fills):
             warnings.extend(
                 f"Cash Balance TRD row {record.row_number} is ambiguous for {len(matched_fills)} fill(s)"
                 for record in candidates
+            )
+            warnings.extend(
+                f"Account Trade History row {fill.row_number} had no unambiguous Cash Balance fee"
+                for fill in matched_fills
             )
             continue
         fee_values = {round(record.fees, 8) for record in candidates}
@@ -526,12 +686,21 @@ def _correlate_fees(fills: list[_TradeFill], records: list[_CashRecord]) -> list
             continue
         for fill, record in zip(matched_fills, candidates):
             fill.event.fees = record.fees
-            reconciled_record_ids.add(id(record))
+            available_records.pop(id(record), None)
+            if fill.source_execution_time.replace(second=0) == record.execution_time.replace(second=0):
+                fill.event.execution_time = record.execution_time
 
-    for record in records:
-        if id(record) not in reconciled_record_ids:
+    for record in available_records.values():
+        warnings.append(
+            f"Cash Balance TRD row {record.row_number} had no unambiguous Account Trade History fill"
+        )
+    for key, matched_fills in fill_groups.items():
+        if not any(fill.event.fees is not None for fill in matched_fills):
+            continue
+        unmatched = [fill for fill in matched_fills if fill.event.fees is None]
+        for fill in unmatched:
             warnings.append(
-                f"Cash Balance TRD row {record.row_number} had no unambiguous Account Trade History fill"
+                f"Account Trade History row {fill.row_number} had no unambiguous Cash Balance fee"
             )
     return warnings
 
@@ -539,7 +708,7 @@ def _correlate_fees(fills: list[_TradeFill], records: list[_CashRecord]) -> list
 def _trade_match_key(fill: _TradeFill) -> tuple[object, ...]:
     event = fill.event
     return (
-        (event.execution_time or datetime.combine(event.trade_date, datetime.min.time())).replace(
+        fill.source_execution_time.replace(
             second=0, microsecond=0
         ),
         "BUY" if (event.effect == "OPEN" and event.side in {"B", "C"})
@@ -551,42 +720,28 @@ def _trade_match_key(fill: _TradeFill) -> tuple[object, ...]:
     )
 
 
-def _record_matches_fill(record: _CashRecord, fill: _TradeFill) -> bool:
-    event = fill.event
-    if record.symbol:
-        description_text = f"{record.symbol} {record.description}".upper()
-        if event.underlying.upper() not in _tokens(description_text):
-            return False
-        if event.exp_date is not None:
-            strike = f"{event.strike:g}" if event.strike is not None else ""
-            option_type = "CALL" if event.call_or_put == "Call" else "PUT"
-            if option_type not in description_text or strike not in description_text:
-                return False
-            if not _description_contains_expiration(description_text, event.exp_date):
-                return False
-    return True
-
-
-def _tokens(value: str) -> set[str]:
-    return set(re.findall(r"[A-Z0-9]+", value.upper()))
-
-
-def _description_contains_expiration(description: str, expiration: date) -> bool:
-    candidates = {
-        expiration.strftime("%m/%d/%y"),
-        expiration.strftime("%m/%d/%Y"),
-        expiration.strftime("%m-%d-%y"),
-        expiration.strftime("%m-%d-%Y"),
-        expiration.strftime("%y%m%d"),
-        expiration.strftime("%b %d %y").upper(),
-        expiration.strftime("%b %d %Y").upper(),
-        expiration.strftime("%d %b %y").upper(),
-        expiration.strftime("%d %b %Y").upper(),
-        expiration.strftime("%d%b%y").upper(),
-        expiration.strftime("%d%b%Y").upper(),
-    }
-    normalized = " ".join(description.upper().split())
-    return any(candidate in normalized for candidate in candidates)
+def _unresolved_ordering_warnings(fills: list[_TradeFill]) -> list[str]:
+    grouped: dict[tuple[str, str, datetime], list[_TradeFill]] = defaultdict(list)
+    for fill in fills:
+        minute = fill.source_execution_time.replace(second=0, microsecond=0)
+        grouped[(fill.event.account, fill.event.symbol, minute)].append(fill)
+    warnings: list[str] = []
+    for grouped_fills in grouped.values():
+        if len(grouped_fills) < 2 or len({fill.event.effect for fill in grouped_fills}) < 2:
+            continue
+        unresolved = [
+            fill
+            for fill in grouped_fills
+            if fill.event.execution_time == fill.source_execution_time
+            and not fill.source_has_seconds
+        ]
+        if unresolved:
+            rows = ", ".join(str(fill.row_number) for fill in unresolved)
+            warnings.append(
+                f"Account Trade History rows {rows} share a minute with OPEN/CLOSE activity "
+                "and lack unambiguous cash seconds; FIFO order is not established"
+            )
+    return warnings
 
 
 def _assign_fill_identities(fills: list[_TradeFill], account: str) -> None:
@@ -595,7 +750,7 @@ def _assign_fill_identities(fills: list[_TradeFill], account: str) -> None:
         event = fill.event
         base = (
             account,
-            event.execution_time.isoformat() if event.execution_time else event.trade_date.isoformat(),
+            fill.source_execution_time.isoformat(),
             event.effect,
             event.side,
             event.symbol,
