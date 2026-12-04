@@ -587,6 +587,58 @@ def test_schwab_reimport_dedups_close_against_blank_lot_without_close_event_id(
     assert table.DataBodyRange.Value[0][9] == ""
 
 
+def test_fidelity_close_with_different_nonblank_lot_id_is_not_deduplicated(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbook_path = tmp_path / "ledger.xlsx"
+    workbook_path.write_text("placeholder", encoding="utf-8")
+    headers = [
+        "Stock",
+        "Stock Symbol",
+        "Open Date",
+        "B/S",
+        "C",
+        "Exit Price",
+        "Close Date",
+        "Status",
+        "Account",
+        "Lot ID",
+    ]
+    existing = [
+        "SPY",
+        "SPY",
+        date(2024, 1, 1),
+        "B",
+        1.0,
+        3.0,
+        date(2024, 1, 5),
+        "Closed",
+        "Fidelity",
+        "older-opening-lot",
+    ]
+    table = FakeTable(headers, [existing.copy()])
+    app = FakeApp([])
+    book = FakeBook(str(workbook_path.resolve()), table, app)
+    app.books.append(book)
+    monkeypatch.setattr(writer, "xw", FakeXw(app))
+    close = _trade(
+        open_date=date(2024, 1, 2),
+        lot_id="new-opening-lot",
+    )
+
+    result = writer.write_trades_detailed(
+        workbook_path, TABLE_NAME, [close], require_lot_id=False
+    )
+
+    assert result.rows_written == 1
+    assert result.skipped_duplicates == 0
+    assert len(table.added_rows) == 1
+    assert table.added_rows[0][10] == "new-opening-lot"
+
+
+
+
+
 def test_schwab_flags_ambiguous_blank_lot_rows_for_review(
     monkeypatch: Any, tmp_path: Path
 ) -> None:

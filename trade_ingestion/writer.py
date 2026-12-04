@@ -256,7 +256,11 @@ def write_trades_detailed(
             ):
                 expected_quantity = close_event_quantities[event_key] if event_key is not None else trade.quantity
                 duplicate_status = _existing_close_status(
-                    headers, trade, initial_rows, expected_quantity=expected_quantity,
+                    headers,
+                    trade,
+                    initial_rows,
+                    expected_quantity=expected_quantity,
+                    allow_blank_lot_fallback=require_lot_id,
                 )
                 if duplicate_status == "duplicate":
                     skipped_duplicates += 1
@@ -672,6 +676,7 @@ def _existing_close_status(
     rows: list[list[Any]],
     *,
     expected_quantity: float,
+    allow_blank_lot_fallback: bool = False,
 ) -> Literal["new", "duplicate", "ambiguous"]:
     if "Close Date" not in headers or "Exit Price" not in headers:
         return "new"
@@ -727,13 +732,32 @@ def _existing_close_status(
     if trade.close_event_id and LOT_ID_COLUMN in headers and "Open Date" in headers:
         lot_index = headers.index(LOT_ID_COLUMN)
         open_index = headers.index("Open Date")
-        # A Lot ID on a row with an opening date may identify the opening fill.
-        legacy_rows = [
-            row for row in legacy_rows
-            if open_index >= len(row) or row[open_index] not in (None, "")
-            or lot_index >= len(row) or not str(row[lot_index] or "").strip()
-            or canonical_close_event_id(str(row[lot_index])) == trade.close_event_id
-        ]
+        filtered_legacy_rows: list[list[Any]] = []
+        for row in legacy_rows:
+            open_value = row[open_index] if open_index < len(row) else None
+            lot_value = str(row[lot_index] or "").strip() if lot_index < len(row) else ""
+            if open_value in (None, ""):
+                # Legacy close-only rows may persist the source close ID in Lot ID.
+                if not lot_value or canonical_close_event_id(lot_value) == trade.close_event_id:
+                    filtered_legacy_rows.append(row)
+                continue
+            if not allow_blank_lot_fallback:
+                # Preserve Fidelity's legacy composite close dedup behavior.
+                filtered_legacy_rows.append(row)
+                continue
+            if not lot_value:
+                # Historical rows without Lot ID retain the composite close fallback.
+                filtered_legacy_rows.append(row)
+                continue
+            # A dated row's Lot ID identifies its opening fill, not the close event.
+            if trade.open_date is not None and lot_value == trade.lot_id:
+                filtered_legacy_rows.append(row)
+        legacy_rows = filtered_legacy_rows
+    if trade.open_date is not None and not allow_blank_lot_fallback:
+        # Fidelity historically deduplicates completed closes only through its
+        # legacy close identity paths. A row's opening Lot ID can belong to a
+        # different fill even when close date/price happen to match.
+        return "new"
     if not legacy_rows:
         return "new"
     if (
