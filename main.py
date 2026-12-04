@@ -60,6 +60,7 @@ def run_pipeline(
         table_name,
         match_result.trades,
         ticker_prompt=ticker_prompt,
+        require_lot_id=broker.strip().lower() == "schwab",
     )
     written = write_result.rows_written
     # Track three independent skip sources: ignored ticker rows, matcher-level
@@ -72,7 +73,7 @@ def run_pipeline(
         failed_conversions=write_result.failed_conversions,
         conversion_failures=write_result.conversion_failures,
         symbol_failures=parse_result.symbol_failures,
-        parse_warnings=parse_result.warnings,
+        parse_warnings=parse_result.warnings + write_result.review_warnings,
         unreconciled_closes=write_result.unreconciled_closes,
     )
 
